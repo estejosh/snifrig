@@ -10,6 +10,10 @@ All notable changes to snifrig are listed here.
 - Earlier releases and commits keep the license they were published under (UFL 3.4 Noncommercial).
 - UFL 1C: projects move forward only.
 
+## Unreleased
+
+- Enforcer: caps the CPU and memory of fleet jobs that exceed what Ferryman granted while the PC slows (and lifts the cap after), holds ungranted heavy processes to the background share, keeps Josh's reserve out of every grant, and names the app that is slowing the PC. See `docs/ENFORCE.md`.
+
 ## 0.4.0-beta.2 - 2026-10-26 (public beta)
 
 The installer is still not code-signed. Report problems to helpmeagent@agentmail.to.

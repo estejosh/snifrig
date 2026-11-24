@@ -42,6 +42,7 @@ pub mod drivehealth;
 pub mod whois;
 pub mod programs;
 pub mod syswatch;
+pub mod enforce;
 
 /// What the fixer can do, mildest first.
 #[derive(Clone, Debug, PartialEq)]

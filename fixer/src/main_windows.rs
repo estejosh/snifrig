@@ -2213,6 +2213,8 @@ fn watch(dir: &Path) {
     // Crash guard (crashguard.rs): freezes the app that is about to run the PC out of memory.
     let mut crash = snifrig_fix::crashguard::Guard::load(dir);
     let mut disk = DiskGuard::default();
+    let mut enforcer = snifrig_fix::enforce::Enforcer::default();
+    let mut grants = snifrig_fix::enforce::Grants::default();
     let mut space = snifrig_fix::drivehealth::Space::default();
     let mut alive = KeepAlive::default();
     let mut watch = Watch { gpu: snifrig_fix::syswatch::GpuPdh::open(), startup_done: snifrig_fix::syswatch::uptime() > 3600.0, ..Default::default() };
@@ -2465,6 +2467,30 @@ fn watch(dir: &Path) {
             for m in disk.tick(now_unix(), gov.procs(), sys::foreground_pid(), act_now) { note(dir, "disk:guard", "done", &m); }
         }
         if mode != Mode::Off { whole_system(dir, n, act_now, gov.procs(), &mut watch, &mut drive_said, &note); }
+        // Enforce Ferryman's grants and name what slows the PC (enforce.rs).
+        if n % 2 == 1 && mode != Mode::Off && act_now {
+            use snifrig_fix::enforce as en;
+            let ram = snifrig_fix::syswatch::ram_mb();
+            if n % 30 == 1 { grants = en::load(dir); grants.clamp(ram); }
+            let (commit_pct, avail_mb) = sys::memory_status().unwrap_or((0.0, 0.0));
+            let pressure = en::Pressure { lag: snifrig_fix::feel::sluggish_with(&snifrig_fix::feel::recent(5), gov.dwm_pct), cpu_pct: gov.total_pct, avail_mb, commit_pct };
+            let windowed = sys::window_pids();
+            let game_now = gov.game.as_ref().map(|g| g.to_lowercase());
+            let is_game = |name: &str| game_now.as_deref() == Some(name.to_lowercase().as_str()) || brain.cache().get(name).map_or(false, |v| v.kind == "game" && v.confidence >= snifrig_fix::brain::MIN_CONF);
+            let is_protected = |name: &str| snifrig_fix::crashguard::protected(name) || snifrig_fix::crashguard::is_wsl(name);
+            let i = en::In { now: now_unix(), procs: gov.procs(), cores: std::thread::available_parallelism().map(|c| c.get()).unwrap_or(1) as f64, total_mb: ram,
+                fg_pid: sys::foreground_pid(), windowed: &windowed, gaming: gov.game.is_some() || sys::fullscreen_d3d(), is_game: &is_game, is_protected: &is_protected, pressure: pressure.slowing() };
+            for e in enforcer.tick(&mut en::SysOs, &grants, &i) {
+                en::log(dir, i.now, &e);
+                let key = match e.kind { en::Kind::Cap => "enforce:cap", en::Kind::Lift => "enforce:lift", en::Kind::Flag => "enforce:flag", en::Kind::AppNotice => "enforce:app", en::Kind::AppEase => "enforce:app-ease", en::Kind::AppRestore => "enforce:app-restore" };
+                note(dir, key, "done", &e.msg);
+                match e.kind {
+                    en::Kind::Flag => { use std::os::windows::process::CommandExt; let _ = std::process::Command::new("ferry").args(["notify", "send", "--source", "snifrig", "--subject", &e.msg.chars().take(60).collect::<String>(), "--state", "no-grant", "--level", "act", "--text", &e.msg]).creation_flags(0x0800_0000).spawn(); }
+                    en::Kind::AppNotice => add_card(dir, "note", "slowdown", &format!("slowapp:{:.0}", now_unix() / 3600.0), &e.msg),
+                    _ => {}
+                }
+            }
+        }
         {
             let t = now_unix();
             let sample = (n % 5 == 0).then(|| snifrig_fix::feel::recent(5)).filter(|f| f.samples > 0)

@@ -235,9 +235,26 @@ pub fn set_affinity(pid: u32, mask: u64) -> Result<(), String> {
     set_cpus(pid, &cpus)
 }
 
-/// CPU caps use cgroups under your user session: later step.
-pub fn cap_cpu(_pid: u32, _percent: u32) -> Result<(), String> { Err("CPU caps are not on Linux yet".into()) }
-pub fn uncap(_pid: u32) -> Result<(), String> { Ok(()) }
+/// Caps are cgroup v2 groups under /sys/fs/cgroup/snifrig (needs that folder delegated to this user,
+/// or root). One group per process: cpu.max for the CPU share, memory.high for memory. memory.high
+/// throttles and reclaims, it never kills.
+fn cg(pid: u32) -> Result<std::path::PathBuf, String> {
+    let d = std::path::PathBuf::from(format!("/sys/fs/cgroup/snifrig/p{}", pid));
+    std::fs::create_dir_all(&d).map_err(|e| format!("cgroup {}: {}", d.display(), e))?;
+    std::fs::write(d.join("cgroup.procs"), pid.to_string()).map_err(|e| format!("cgroup.procs: {}", e))?;
+    Ok(d)
+}
+fn cg_set(pid: u32, file: &str, val: String) -> Result<(), String> {
+    std::fs::write(cg(pid)?.join(file), val).map_err(|e| format!("{}: {}", file, e))
+}
+/// `percent` is a share of the whole machine, like the Windows job-object cap.
+pub fn cap_cpu(pid: u32, percent: u32) -> Result<(), String> {
+    let cpus = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1) as u64;
+    cg_set(pid, "cpu.max", format!("{} 100000", (percent.clamp(1, 100) as u64 * cpus * 100_000 / 100).max(1000)))
+}
+pub fn uncap(pid: u32) -> Result<(), String> { if std::path::Path::new(&format!("/sys/fs/cgroup/snifrig/p{}", pid)).exists() { cg_set(pid, "cpu.max", "max 100000".into()) } else { Ok(()) } }
+pub fn cap_mem(pid: u32, mb: f64) -> Result<(), String> { cg_set(pid, "memory.high", format!("{}", (mb.max(64.0) * 1048576.0) as u64)) }
+pub fn uncap_mem(pid: u32) -> Result<(), String> { if std::path::Path::new(&format!("/sys/fs/cgroup/snifrig/p{}", pid)).exists() { cg_set(pid, "memory.high", "max".into()) } else { Ok(()) } }
 
 /// pid still has that start time and program name.
 pub fn image_matches(pid: u32, created: u64, name: &str) -> bool {

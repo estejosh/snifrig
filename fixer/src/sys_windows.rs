@@ -423,6 +423,21 @@ pub fn uncap(pid: u32) -> Result<(), String> {
     set_rate(j as HANDLE, JOB_OBJECT_CPU_RATE_CONTROL_ENABLE | JOB_OBJECT_CPU_RATE_CONTROL_HARD_CAP, 10000)
 }
 
+/// Memory limit that slows, never kills: the process's working set may not pass `mb`, so it pages
+/// against itself instead of taking RAM from everything else (a job-object style hard working-set max).
+pub fn cap_mem(pid: u32, mb: f64) -> Result<(), String> {
+    let h = open(pid, PROCESS_SET_QUOTA | PROCESS_QUERY_LIMITED_INFORMATION)?;
+    let max = (mb.max(64.0) * 1048576.0) as usize;
+    // QUOTA_LIMITS_HARDWS_MAX_ENABLE = 4, QUOTA_LIMITS_HARDWS_MIN_DISABLE = 2
+    if unsafe { windows_sys::Win32::System::Memory::SetProcessWorkingSetSizeEx(h.0, 1 << 20, max, 4 | 2) } == 0 { Err("SetProcessWorkingSetSizeEx failed".into()) } else { Ok(()) }
+}
+
+/// Take the working-set limit off again (QUOTA_LIMITS_HARDWS_MAX_DISABLE = 8, MIN_DISABLE = 2).
+pub fn uncap_mem(pid: u32) -> Result<(), String> {
+    let h = open(pid, PROCESS_SET_QUOTA | PROCESS_QUERY_LIMITED_INFORMATION)?;
+    if unsafe { windows_sys::Win32::System::Memory::SetProcessWorkingSetSizeEx(h.0, 204800, 1 << 40, 8 | 2) } == 0 { Err("SetProcessWorkingSetSizeEx(lift) failed".into()) } else { Ok(()) }
+}
+
 fn ft(f: FILETIME) -> u64 { ((f.dwHighDateTime as u64) << 32) | f.dwLowDateTime as u64 }
 
 pub fn image_matches(pid: u32, created: u64, name: &str) -> bool {
