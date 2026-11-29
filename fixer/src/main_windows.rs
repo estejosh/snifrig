@@ -2384,6 +2384,16 @@ fn watch(dir: &Path) {
         if n % 60 == 45 { keep_alive(dir, &mut alive); }
         // What runs, every 10 minutes: the program review (programs.rs) learns from it what is used.
         if n % 600 == 310 { snifrig_fix::programs::note_seen(dir, &snifrig_fix::programs::win::running_paths(), now_unix()); }
+        // Build output in the folders build-cleanup.txt names, every 6 hours (junk.rs). Slow on
+        // big trees, so it runs beside the loop; the result goes to build-cleanup.log.
+        if n % 21600 == 4000 && dir.join(snifrig_fix::junk::BUILD_CLEANUP).exists() {
+            let d = dir.to_path_buf();
+            std::thread::spawn(move || {
+                let (k, bytes) = snifrig_fix::junk::clear_stale_builds(&d);
+                if k > 0 { let _ = std::fs::OpenOptions::new().create(true).append(true).open(d.join("build-cleanup.log"))
+                    .and_then(|mut f| { use std::io::Write; writeln!(f, "{:.0}\tcleared {} build folders, {}", now_unix(), k, snifrig_fix::junk::human(bytes)) }); }
+            });
+        }
         let act_now = matches!(mode, Mode::Ask | Mode::Auto) && !paused;
         if let Some(r) = DRIVE_PROBE.lock().ok().and_then(|mut g| g.take()) { drive_report(dir, r, &mut drive_said); }
         if let Some((vols, floods)) = disk_check(dir) {

@@ -146,6 +146,68 @@ fn newest_inside(p: &Path, now: f64) -> f64 {
     newest
 }
 
+/// Folders where agents build many projects (build-cleanup.txt: one `<folder>\t<days>` per line).
+/// Under each, a project's build output (a `target*` folder holding CACHEDIR.TAG) is deleted once
+/// the project's own files have not changed for that many days (29 Nov: Ferryman's order copies
+/// kept 601 GB of build output and grew 100 GB a day). Build output only: source, .git and
+/// branches stay, and a project a running program lives in is left alone. Output is rebuildable,
+/// so this deletes outright instead of quarantining.
+pub const BUILD_CLEANUP: &str = "build-cleanup.txt";
+
+/// Newest change to a project's own files, in days, skipping build output and .git.
+fn source_age_days(p: &Path, now: f64) -> f64 {
+    let mut newest = f64::MAX;
+    let mut stack = vec![p.to_path_buf()];
+    let mut n = 0usize;
+    while let Some(d) = stack.pop() {
+        let Ok(rd) = std::fs::read_dir(&d) else { continue };
+        for e in rd.flatten() {
+            n += 1;
+            if n > 200_000 { return newest; }
+            let Ok(m) = e.metadata() else { continue };
+            if m.is_dir() {
+                let name = e.file_name().to_string_lossy().to_lowercase();
+                if !is_reparse(&m) && !name.starts_with("target") && name != ".git" && name != "node_modules" { stack.push(e.path()); }
+            } else {
+                newest = newest.min(age_days(&m, now));
+            }
+        }
+    }
+    newest
+}
+
+/// Build-output folders under `root` whose project has been idle at least `days`.
+pub fn stale_build_dirs(root: &Path, days: f64, now: f64, running: &[String]) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    let Ok(rd) = std::fs::read_dir(root) else { return out };
+    for proj in rd.flatten().map(|e| e.path()).filter(|p| p.is_dir()) {
+        let targets: Vec<PathBuf> = std::fs::read_dir(&proj).map(|r| r.flatten().map(|e| e.path())
+            .filter(|t| t.is_dir() && t.file_name().map_or(false, |n| n.to_string_lossy().to_lowercase().starts_with("target")) && t.join("CACHEDIR.TAG").exists()).collect()).unwrap_or_default();
+        if targets.is_empty() { continue; }
+        let inside = format!("{}\\", proj.display()).to_lowercase().replace('/', "\\");
+        if running.iter().any(|r| r.replace('/', "\\").starts_with(&inside)) { continue; }
+        if source_age_days(&proj, now) < days { continue; }
+        out.extend(targets);
+    }
+    out
+}
+
+/// Clear stale build output in every folder build-cleanup.txt names. Returns (folders, bytes).
+pub fn clear_stale_builds(dir: &Path) -> (usize, u64) {
+    let cfg = std::fs::read_to_string(dir.join(BUILD_CLEANUP)).unwrap_or_default();
+    let running = running_paths();
+    let (mut n, mut bytes) = (0usize, 0u64);
+    for l in cfg.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with('#')) {
+        let (root, days) = match l.rsplit_once(['\t', ' ']) { Some((r, d)) => (r.trim(), d.trim().parse().unwrap_or(3.0)), None => (l, 3.0) };
+        for t in stale_build_dirs(Path::new(root), days, now(), &running) {
+            let mut len = 0u64;
+            walk(&t, |_, l, _| len += l);
+            if std::fs::remove_dir_all(&t).is_ok() { n += 1; bytes += len; }
+        }
+    }
+    (n, bytes)
+}
+
 /// Full paths of every running program (lowercase): a build folder or Python environment a
 /// running program lives in is in use, and never offered for cleanup.
 #[cfg(not(windows))]
@@ -469,5 +531,28 @@ mod tests {
         assert!(matches(inst, Path::new("C:\\u\\Downloads\\setup.EXE"), 40.0));
         assert!(!matches(inst, Path::new("C:\\u\\Downloads\\setup.exe"), 3.0), "recent installers stay");
         assert!(!matches(inst, Path::new("C:\\u\\Downloads\\photo.jpg"), 400.0));
+    }
+
+    #[test]
+    fn stale_build_output_goes_source_stays() {
+        let root = std::env::temp_dir().join(format!("snifrig-builds-{}", std::process::id()));
+        let mk = |proj: &str, src_age_days: f64| {
+            let p = root.join(proj);
+            std::fs::create_dir_all(p.join("src")).unwrap();
+            std::fs::create_dir_all(p.join("target").join("debug")).unwrap();
+            std::fs::write(p.join("target").join("CACHEDIR.TAG"), "Signature: 8a477f597d28d172789f06886806bc55").unwrap();
+            std::fs::write(p.join("target").join("debug").join("big.rlib"), vec![0u8; 1000]).unwrap();
+            let f = p.join("src").join("main.rs");
+            std::fs::write(&f, "fn main() {}").unwrap();
+            let t = std::time::SystemTime::now() - std::time::Duration::from_secs_f64(src_age_days * 86400.0);
+            std::fs::File::options().write(true).open(&f).unwrap().set_modified(t).unwrap();
+        };
+        mk("old-order", 10.0);
+        mk("fresh-order", 0.5);
+        mk("busy-order", 10.0);
+        let busy = vec![root.join("busy-order").join("target").join("debug").join("cargo.exe").display().to_string().to_lowercase()];
+        let found = stale_build_dirs(&root, 3.0, now(), &busy);
+        assert_eq!(found, vec![root.join("old-order").join("target")], "only the idle, not-running project");
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
