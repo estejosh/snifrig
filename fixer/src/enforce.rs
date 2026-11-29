@@ -42,12 +42,14 @@ const APP_NOTICE_SECS: f64 = 3600.0;
 pub struct Grant { pub name: String, pub pid: u32, pub cpu_pct: f64, pub mem_mb: f64 }
 
 #[derive(Clone, Debug, PartialEq)]
-pub struct Grants { pub reserve_cpu_pct: f64, pub reserve_mem_mb: f64, pub list: Vec<Grant> }
+pub struct Grants { pub reserve_cpu_pct: f64, pub reserve_mem_mb: f64, pub list: Vec<Grant>,
+    /// grants.jsonl exists: Ferryman is granting on this machine. Without it nothing is "ungranted".
+    pub present: bool }
 
-impl Default for Grants { fn default() -> Self { Grants { reserve_cpu_pct: 25.0, reserve_mem_mb: 16384.0, list: Vec::new() } } }
+impl Default for Grants { fn default() -> Self { Grants { reserve_cpu_pct: 25.0, reserve_mem_mb: 16384.0, list: Vec::new(), present: false } } }
 
 pub fn parse(text: &str) -> Grants {
-    let mut g = Grants::default();
+    let mut g = Grants { present: true, ..Grants::default() };
     for l in text.lines().map(str::trim).filter(|l| l.starts_with('{')) {
         if let Some(v) = num_field(l, "reserve_cpu_pct") { g.reserve_cpu_pct = v.clamp(0.0, 100.0); }
         if let Some(v) = num_field(l, "reserve_mem_mb") { g.reserve_mem_mb = v.max(0.0); }
@@ -58,7 +60,7 @@ pub fn parse(text: &str) -> Grants {
     g
 }
 
-pub fn load(dir: &Path) -> Grants { parse(&std::fs::read_to_string(dir.join(FILE)).unwrap_or_default()) }
+pub fn load(dir: &Path) -> Grants { std::fs::read_to_string(dir.join(FILE)).map(|t| parse(&t)).unwrap_or_default() }
 
 impl Grants {
     /// Josh's reserve is never handed out: grants share what is left, in order, whatever they ask.
@@ -223,7 +225,7 @@ impl Enforcer {
         // ---- heavy processes without a grant ----
         let apps = self.app_groups(i, &by_pid, &use_pct, &granted);
         let app_pids: HashSet<u32> = apps.iter().flat_map(|a| a.pids.iter().copied()).collect();
-        for p in i.procs {
+        for p in i.procs.iter().filter(|_| g.present) {
             if granted.contains(&p.pid) || app_pids.contains(&p.pid) || i.windowed.contains(&p.pid) || (i.is_protected)(&p.name) || (i.is_game)(&p.name) || crate::crashguard::is_wsl(&p.name) { continue; }
             let (cpu, mem) = (machine(&[p.pid]), p.private as f64 / 1048576.0);
             let key = format!("heavy:{}:{}", p.pid, p.created);
@@ -426,6 +428,15 @@ mod enforce_tests {
         assert_eq!(all.iter().filter(|x| x.kind == Kind::Flag).count(), 1, "flagged once");
         assert_eq!(os.caps.iter().filter(|c| c.0 == 50).count(), 1);
         assert_eq!(os.caps[0].1, Some(BACKGROUND_PCT));
+    }
+
+    /// No grants.jsonl (Ferryman is not granting here yet): nothing is flagged or capped as "no grant".
+    #[test]
+    fn no_grants_file_means_nothing_is_ungranted() {
+        let (mut e, mut os, g) = (Enforcer::default(), Fake::default(), Grants::default());
+        let mut all = Vec::new();
+        for t in 0..6 { let s = t as f64 * 2.0; all.extend(run(&mut e, &mut os, &g, 1000.0 + s, &[proc(50, 1, "cargo.exe", s * 8.0, 500)], &[], None, Some("the CPU is 95% busy"))); }
+        assert!(all.is_empty() && os.caps.is_empty(), "{:?}", all);
     }
 
     #[test]
