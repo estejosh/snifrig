@@ -225,8 +225,18 @@ impl Enforcer {
         // ---- heavy processes without a grant ----
         let apps = self.app_groups(i, &by_pid, &use_pct, &granted);
         let app_pids: HashSet<u32> = apps.iter().flat_map(|a| a.pids.iter().copied()).collect();
+        // Started by Josh: some parent up the chain owns a window (his terminal, his editor).
+        let from_window = |p: &Proc| {
+            let mut cur = p;
+            for _ in 0..32 {
+                let Some(par) = by_pid.get(&cur.ppid).copied().filter(|par| par.created <= cur.created && par.pid != cur.pid) else { return false };
+                if i.windowed.contains(&par.pid) { return true; }
+                cur = par;
+            }
+            false
+        };
         for p in i.procs.iter().filter(|_| g.present) {
-            if granted.contains(&p.pid) || app_pids.contains(&p.pid) || i.windowed.contains(&p.pid) || (i.is_protected)(&p.name) || (i.is_game)(&p.name) || crate::crashguard::is_wsl(&p.name) { continue; }
+            if granted.contains(&p.pid) || app_pids.contains(&p.pid) || i.windowed.contains(&p.pid) || from_window(p) || (i.is_protected)(&p.name) || (i.is_game)(&p.name) || crate::crashguard::is_wsl(&p.name) { continue; }
             let (cpu, mem) = (machine(&[p.pid]), p.private as f64 / 1048576.0);
             let key = format!("heavy:{}:{}", p.pid, p.created);
             if cpu < HEAVY_CPU_PCT && mem < HEAVY_MEM_MB { self.streak.remove(&key); continue; }
@@ -428,6 +438,19 @@ mod enforce_tests {
         assert_eq!(all.iter().filter(|x| x.kind == Kind::Flag).count(), 1, "flagged once");
         assert_eq!(os.caps.iter().filter(|c| c.0 == 50).count(), 1);
         assert_eq!(os.caps[0].1, Some(BACKGROUND_PCT));
+    }
+
+    /// A build Josh starts in his terminal (cargo under a windowed shell) is his, not ungranted.
+    #[test]
+    fn build_started_from_a_terminal_is_left_alone() {
+        let (mut e, mut os, g) = (Enforcer::default(), Fake::default(), grants());
+        let mut all = Vec::new();
+        for t in 0..6 {
+            let s = t as f64 * 2.0;
+            let procs = [proc(30, 1, "windowsterminal.exe", 0.0, 100), proc(31, 30, "pwsh.exe", 0.0, 100), proc(50, 31, "cargo.exe", s * 8.0, 500)];
+            all.extend(run(&mut e, &mut os, &g, 1000.0 + s, &procs, &[30], Some(30), Some("the CPU is 95% busy")));
+        }
+        assert!(!all.iter().any(|x| x.kind == Kind::Flag) && !os.caps.iter().any(|c| c.0 == 50), "{:?}", all);
     }
 
     /// No grants.jsonl (Ferryman is not granting here yet): nothing is flagged or capped as "no grant".

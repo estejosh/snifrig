@@ -36,7 +36,22 @@ pub fn spawner(msg: &str) -> Option<(String, u32)> {
     split_name_pid(tok)
 }
 
+/// Build and source tools: a busy or growing one is a build at work, not a fault. Reported, never ended.
+const BUILD_TOOLS: [&str; 14] = ["cargo", "rustc", "git", "git-lfs", "link", "cl", "msbuild", "cmake", "ninja", "make", "gcc", "clang", "ld", "rust-lld"];
+
 pub fn plan(a: &Alert) -> Intent {
+    let mut it = plan_raw(a);
+    if let (Action::Terminate, Subject::Pid { name, .. }) = (&it.action, &it.subject) {
+        let n = name.to_ascii_lowercase();
+        if BUILD_TOOLS.contains(&n.trim_end_matches(".exe")) {
+            it.why = format!("{} is a build tool; {} (reported only: snifrig never ends a build)", name, it.why);
+            it.action = Action::Report;
+        }
+    }
+    it
+}
+
+fn plan_raw(a: &Alert) -> Intent {
     let mk = |subject, action, why: &str| Intent { alert: a.clone(), subject, action, why: why.to_string() };
     let k = a.key.as_str();
 
@@ -81,4 +96,18 @@ pub fn plan(a: &Alert) -> Intent {
             "RAM is nearly full; trimming the largest process frees physical memory without closing it");
     }
     mk(Subject::None, Action::Report, "no single process to act on; logged for review")
+}
+
+#[cfg(test)]
+mod build_tool_tests {
+    use super::*;
+    fn alert(key: &str, msg: &str) -> Alert { Alert { t: String::new(), key: key.into(), msg: msg.into() } }
+
+    #[test]
+    fn build_tools_are_reported_never_ended() {
+        let it = plan(&alert("tag:NtFU", "Spawn burst watch: cargo.exe#38324 started 40 processes"));
+        assert_eq!(it.action, Action::Report, "{}", it.why);
+        assert_eq!(plan(&alert("pm:git.exe#17832", "")).action, Action::Report);
+        assert_eq!(plan(&alert("pm:SrTasks.exe#43012", "")).action, Action::Terminate, "other programs still get the card");
+    }
 }

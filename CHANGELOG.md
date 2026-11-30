@@ -13,6 +13,8 @@ All notable changes to snifrig are listed here.
 ## Unreleased
 
 - Enforcer: caps the CPU and memory of fleet jobs that exceed what Ferryman granted while the PC slows (and lifts the cap after), holds ungranted heavy processes to the background share, keeps Josh's reserve out of every grant, and names the app that is slowing the PC. See `docs/ENFORCE.md`.
+- Build tools (cargo, rustc, git, link, ...) are reported, never offered for ending.
+- A rule that is refused (never-touch list) is logged once per run instead of every few seconds.
 
 ## 0.4.0-beta.2 - 2026-10-26 (public beta)
 

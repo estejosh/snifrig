@@ -1776,7 +1776,15 @@ fn log_enf(dir: &Path, applied: Vec<rules::Applied>, acting: bool) {
                 }
             }
             "max_instances" => ledger::record(dir, &alert, &Action::Terminate, Some(&t), "would", &format!("would ask before ending it: {}", a.note)),
-            "refused" => ledger::record(dir, &alert, &Action::LowerPriority, Some(&t), "refused", &format!("rule not applied: {}", a.note)),
+            // A refused rule stays refused: log it once per run, not every few seconds.
+            "refused" => {
+                static SAID: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+                let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
+                if !said.contains(&a.note) {
+                    said.push(a.note.clone());
+                    ledger::record(dir, &alert, &Action::LowerPriority, Some(&t), "refused", &format!("rule not applied: {} (said once until snifrig restarts)", a.note));
+                }
+            }
             _ => {
                 let (status, note) = match (&a.result, acting) {
                     (_, false) => ("would", format!("rule: {}", a.note)),
