@@ -101,26 +101,7 @@ pub fn local_offset_secs() -> i64 {
     }
 }
 
-/// Seconds since your last input, from the login session's idle hint (GNOME, KDE and most
-/// desktops set it). 0 when unknown, which reads as "you are here": the careful answer.
-pub fn idle_secs() -> f64 {
-    use std::sync::Mutex;
-    static CACHE: Mutex<(f64, f64)> = Mutex::new((0.0, 0.0));
-    let now = crate::now_unix();
-    if let Ok(c) = CACHE.lock() { if now - c.0 < 10.0 { return c.1; } }
-    let v = std::process::Command::new("loginctl").args(["show-session", "auto", "-p", "IdleHint", "-p", "IdleSinceHint"]).output().ok()
-        .and_then(|o| {
-            let s = String::from_utf8_lossy(&o.stdout).to_string();
-            let idle = s.lines().any(|l| l.trim() == "IdleHint=yes");
-            let since: f64 = s.lines().find_map(|l| l.strip_prefix("IdleSinceHint=")?.trim().parse().ok())?;
-            Some(if idle && since > 0.0 { (now - since / 1e6).max(0.0) } else { 0.0 })
-        }).unwrap_or(0.0);
-    if let Ok(mut c) = CACHE.lock() { *c = (now, v); }
-    v
-}
-
-/// Full-screen detection comes with the desktop support (X11, KDE, wlroots, GNOME): later step.
-pub fn fullscreen_d3d() -> bool { false }
+pub use crate::probe::{fullscreen_d3d, idle_secs, mic_in_use};
 pub fn covers_monitor(_h: isize) -> bool { false }
 pub fn minimize_quietly(_h: isize) -> bool { false }
 /// Which windows are open and which is in front: later step (per desktop). Empty means

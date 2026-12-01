@@ -14,6 +14,9 @@ pub mod plan;
 pub mod policy;
 pub mod proc;
 pub mod sha256;
+// Presence probes live in the free monitor's source tree: one copy, used by both.
+#[path = "../../src/probe.rs"]
+pub mod probe;
 pub mod sys;
 pub mod os_ext;
 pub mod governor;

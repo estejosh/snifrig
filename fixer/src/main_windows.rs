@@ -2222,6 +2222,8 @@ fn watch(dir: &Path) {
     let mut crash = snifrig_fix::crashguard::Guard::load(dir);
     let mut disk = DiskGuard::default();
     let mut enforcer = snifrig_fix::enforce::Enforcer::default();
+    let mut peak = snifrig_fix::perfmode::Peak::new(dir);
+    let mut peak_window = false;
     let mut grants = snifrig_fix::enforce::Grants::default();
     let mut space = snifrig_fix::drivehealth::Space::default();
     let mut alive = KeepAlive::default();
@@ -2475,6 +2477,14 @@ fn watch(dir: &Path) {
             for m in disk.tick(now_unix(), gov.procs(), sys::foreground_pid(), act_now) { note(dir, "disk:guard", "done", &m); }
         }
         if mode != Mode::Off { whole_system(dir, n, act_now, gov.procs(), &mut watch, &mut drive_said, &note); }
+        // Peak mode: away with a long window ahead (the monitor's machine.json). The window is read every
+        // 15 s; whether you are away is probed every tick, so it ends within a second or two of input.
+        if n % 15 == 0 { peak_window = std::fs::read_to_string(dir.join("machine.json")).map_or(false, |t| snifrig_fix::perfmode::peak_window(&t, now_unix())); }
+        {
+            let (idle, fs) = (sys::idle_secs(), sys::fullscreen_d3d());
+            let away = peak_window && mode != Mode::Off && !snifrig_fix::probe::presence(idle, fs, idle >= snifrig_fix::probe::AWAY_SECS && !fs && sys::mic_in_use()).0;
+            for m in peak.tick(away, act_now, perf.game.is_some()) { note(dir, "perf:peak", if act_now { "done" } else { "would" }, &m); }
+        }
         // Enforce Ferryman's grants and name what slows the PC (enforce.rs).
         if n % 2 == 1 && mode != Mode::Off && act_now {
             use snifrig_fix::enforce as en;
@@ -2487,7 +2497,7 @@ fn watch(dir: &Path) {
             let is_game = |name: &str| game_now.as_deref() == Some(name.to_lowercase().as_str()) || brain.cache().get(name).map_or(false, |v| v.kind == "game" && v.confidence >= snifrig_fix::brain::MIN_CONF);
             let is_protected = |name: &str| snifrig_fix::crashguard::protected(name) || snifrig_fix::crashguard::is_wsl(name);
             let i = en::In { now: now_unix(), procs: gov.procs(), cores: std::thread::available_parallelism().map(|c| c.get()).unwrap_or(1) as f64, total_mb: ram,
-                fg_pid: sys::foreground_pid(), windowed: &windowed, gaming: gov.game.is_some() || sys::fullscreen_d3d(), is_game: &is_game, is_protected: &is_protected, pressure: pressure.slowing() };
+                fg_pid: sys::foreground_pid(), windowed: &windowed, gaming: gov.game.is_some() || sys::fullscreen_d3d(), is_game: &is_game, is_protected: &is_protected, pressure: pressure.slowing(), peak: peak.on };
             for e in enforcer.tick(&mut en::SysOs, &grants, &i) {
                 en::log(dir, i.now, &e);
                 let key = match e.kind { en::Kind::Cap => "enforce:cap", en::Kind::Lift => "enforce:lift", en::Kind::Flag => "enforce:flag", en::Kind::AppNotice => "enforce:app", en::Kind::AppEase => "enforce:app-ease", en::Kind::AppRestore => "enforce:app-restore" };
@@ -2768,7 +2778,7 @@ fn watch(dir: &Path) {
         n += 1;
         std::thread::sleep(std::time::Duration::from_millis(1000));
     }
-    { let a = gov.acting; log_gov(dir, gov.restore_all(a), a); for m in perf.stop(a) { note(dir, "perf:mode", "done", &m); } }
+    { let a = gov.acting; log_gov(dir, gov.restore_all(a), a); for m in perf.stop(a) { note(dir, "perf:mode", "done", &m); } for m in peak.stop(a, "fixer stopping") { note(dir, "perf:peak", "done", &m); } }
     for (pid, created, name) in disk.slowed.drain(..) { if sys::image_matches(pid, created, &name) { let _ = sys::set_io_priority(pid, 2); } }
     for (pid, _) in watch.fair.lowered.drain(..) { let _ = snifrig_fix::syswatch::set_gpu_priority(pid, 2); }
     base.save(dir, now_unix());

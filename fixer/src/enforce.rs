@@ -128,6 +128,8 @@ pub struct In<'a> {
     pub is_game: &'a dyn Fn(&str) -> bool,
     pub is_protected: &'a dyn Fn(&str) -> bool,
     pub pressure: Option<String>,
+    /// Peak mode (Josh is away for long): granted jobs run uncapped.
+    pub peak: bool,
 }
 
 struct Capped { created: u64, name: String, label: String, since: f64 }
@@ -185,6 +187,7 @@ impl Enforcer {
             let pids = tree(roots);
             granted.extend(pids.iter().copied());
             if pids.is_empty() { continue; }
+            if i.peak { for pid in &pids { if self.capped.remove(pid).is_some() { os.lift(*pid); } } continue; }
             let label = if gr.name.is_empty() { format!("pid {}", gr.pid) } else { gr.name.clone() };
             let (cpu, mem) = (machine(&pids), mem_of(&pids));
             let (over_cpu, over_mem) = (gr.cpu_pct > 0.0 && cpu > gr.cpu_pct * SLACK, gr.mem_mb > 0.0 && mem > gr.mem_mb * SLACK);
@@ -367,7 +370,7 @@ mod enforce_tests {
     fn none_protected(n: &str) -> bool { n.starts_with("snifrig") }
     fn run(e: &mut Enforcer, os: &mut Fake, g: &Grants, now: f64, procs: &[Proc], windowed: &[u32], fg: Option<u32>, slow: Option<&str>) -> Vec<Event> {
         let w: HashSet<u32> = windowed.iter().copied().collect();
-        let i = In { now, procs, cores: 16.0, total_mb: 65536.0, fg_pid: fg, windowed: &w, gaming: false, is_game: &no_game, is_protected: &none_protected, pressure: slow.map(String::from) };
+        let i = In { now, procs, cores: 16.0, total_mb: 65536.0, fg_pid: fg, windowed: &w, gaming: false, is_game: &no_game, is_protected: &none_protected, pressure: slow.map(String::from), peak: false };
         e.tick(os, g, &i)
     }
     fn grants() -> Grants { parse("{\"reserve_cpu_pct\":25,\"reserve_mem_mb\":16384}\n{\"name\":\"job.exe\",\"cpu_pct\":20,\"mem_mb\":4096}\n") }
@@ -496,7 +499,7 @@ mod enforce_tests {
         let w: HashSet<u32> = [90].into_iter().collect();
         let procs = [proc(90, 1, "game.exe", 0.0, 9000), proc(91, 1, "x.exe", 0.0, 10)];
         let isg = |n: &str| n == "game.exe";
-        let i = In { now: 1000.0, procs: &procs, cores: 16.0, total_mb: 65536.0, fg_pid: Some(91), windowed: &w, gaming: false, is_game: &isg, is_protected: &none_protected, pressure: Some("input is lagging".into()) };
+        let i = In { now: 1000.0, procs: &procs, cores: 16.0, total_mb: 65536.0, fg_pid: Some(91), windowed: &w, gaming: false, is_game: &isg, is_protected: &none_protected, pressure: Some("input is lagging".into()), peak: false };
         let ev = Enforcer::default().tick(&mut os, &g, &i);
         assert!(ev.is_empty() && os.prio.is_empty(), "a game is never touched or blamed: {:?}", ev);
     }

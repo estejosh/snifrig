@@ -810,6 +810,7 @@ pub fn run() {
     let _mutex = unsafe { CreateMutexW(std::ptr::null(), 0, name.as_ptr()) };
     if unsafe { GetLastError() } == 183 { eprintln!("snifrig is already running."); std::process::exit(1); }
 
+    crate::machinestate::start(dir.clone());
     let _ = fs::remove_file(dir.join("stop")); // a stale stop request must not kill a fresh start
     let interval: f64 = flag("--interval").and_then(|s| s.parse().ok()).unwrap_or(60.0f64).max(1.0);
     let max_cycles: u64 = flag("--cycles").and_then(|s| s.parse().ok()).unwrap_or(u64::MAX);

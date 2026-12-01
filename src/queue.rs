@@ -93,6 +93,9 @@ fn tickets(q: &Path) -> Vec<(String, bool, String)> {
     out
 }
 
+/// A heavy job holds a `.run` ticket right now (the machine state file ticks faster while one does).
+pub fn heavy_running(dir: &Path) -> bool { tickets(&dir.join("queue")).iter().any(|t| t.1) }
+
 /// `snifrig can-i-start`, `snifrig run`, `snifrig queue`. None when `args` is something else.
 pub fn cli(args: &[String]) -> Option<i32> {
     let cmd = args.first()?.as_str();

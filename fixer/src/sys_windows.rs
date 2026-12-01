@@ -145,35 +145,12 @@ pub fn local_offset_secs() -> i64 {
     }
 }
 
-#[link(name = "shell32", kind = "raw-dylib")]
-extern "system" { fn SHQueryUserNotificationState(state: *mut i32) -> i32; }
-
-#[link(name = "user32", kind = "raw-dylib")]
-extern "system" { fn GetLastInputInfo(lii: *mut [u32; 2]) -> i32; }
 #[link(name = "kernel32", kind = "raw-dylib")]
 extern "system" { fn GetTickCount64() -> u64; }
-
-/// Seconds since your last mouse or key input.
-pub fn idle_secs() -> f64 {
-    let mut lii = [8u32, 0u32];
-    unsafe {
-        if GetLastInputInfo(&mut lii) == 0 { return 0.0; }
-        let now = (GetTickCount64() & 0xFFFF_FFFF) as u32;
-        now.wrapping_sub(lii[1]) as f64 / 1000.0
-    }
-}
+pub use crate::probe::{fullscreen_d3d, idle_secs, mic_in_use};
 
 /// When Windows started (unix seconds).
 pub fn boot_unix() -> f64 { crate::now_unix() - unsafe { GetTickCount64() } as f64 / 1000.0 }
-
-/// True while a Direct3D app runs exclusive full screen (QUNS_RUNNING_D3D_FULL_SCREEN).
-pub fn fullscreen_d3d() -> bool {
-    let mut st = 0i32;
-    if unsafe { SHQueryUserNotificationState(&mut st) } != 0 { return false; }
-    // 3 = exclusive full screen; 2 = busy: a borderless full-screen game shows up this way too,
-    // so check that the window in front really covers its whole monitor.
-    st == 3 || (st == 2 && front_covers_monitor())
-}
 
 /// True if this window covers its whole monitor (a full-screen or borderless full-screen window).
 pub fn covers_monitor(h: isize) -> bool {
@@ -196,24 +173,6 @@ pub fn covers_monitor(h: isize) -> bool {
 pub fn minimize_quietly(h: isize) -> bool {
     use windows_sys::Win32::UI::WindowsAndMessaging::ShowWindowAsync;
     unsafe { ShowWindowAsync(h as windows_sys::Win32::Foundation::HWND, 7 /* SW_SHOWMINNOACTIVE */) != 0 }
-}
-
-fn front_covers_monitor() -> bool {
-    use windows_sys::Win32::Foundation::RECT;
-    use windows_sys::Win32::Graphics::Gdi::{GetMonitorInfoW, MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTONEAREST};
-    use windows_sys::Win32::UI::WindowsAndMessaging::GetWindowRect;
-    unsafe {
-        let h = GetForegroundWindow();
-        if h.is_null() { return false; }
-        let mut r: RECT = std::mem::zeroed();
-        if GetWindowRect(h, &mut r) == 0 { return false; }
-        let m = MonitorFromWindow(h, MONITOR_DEFAULTTONEAREST);
-        let mut mi: MONITORINFO = std::mem::zeroed();
-        mi.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
-        if GetMonitorInfoW(m, &mut mi) == 0 { return false; }
-        let s = mi.rcMonitor;
-        r.left <= s.left && r.top <= s.top && r.right >= s.right && r.bottom >= s.bottom
-    }
 }
 
 /// Pids that own a visible top-level window with a title (what a person would call an open app).

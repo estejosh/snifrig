@@ -156,6 +156,77 @@ fn plan_name(list: &str, guid: &str) -> String {
     parse_plans(list).into_iter().find(|(g, _)| g == guid).map(|(_, n)| n).unwrap_or_else(|| guid.to_string())
 }
 
+/// Peak mode: Josh is away and will be for a long while (the monitor's forecast says so), so the
+/// machine goes to High performance and Ferryman's granted jobs are not eased. It ends the moment
+/// he is back. `machine.json` is the monitor's machine state file.
+pub const PEAK_MIN_LEFT_SECS: f64 = 7200.0;
+
+/// Pure: does the machine state file say "away, with a long window ahead"? (Fresh within 3 min.)
+pub fn peak_window(state: &str, now: f64) -> bool {
+    let num = |s: &str, k: &str| crate::json::num_field(s, k);
+    if num(state, "updated_at").map_or(true, |u| now - u > 180.0) || !state.contains("\"present\":false") { return false; }
+    let Some(i) = state.find("\"forecast\":[") else { return false };
+    let list = state[i + 12..].split(']').next().unwrap_or("");
+    list.split("},{").any(|w| match (num(w, "start"), num(w, "expected_secs")) {
+        (Some(s), Some(e)) => s <= now + 60.0 && s + e - now >= PEAK_MIN_LEFT_SECS,
+        _ => false,
+    })
+}
+
+pub struct Peak { dir: PathBuf, ours: Option<String>, pub on: bool }
+
+impl Peak {
+    pub fn new(dir: &Path) -> Peak { Peak { dir: dir.to_path_buf(), ours: None, on: false } }
+
+    /// One tick; `want` is peak_window and still away right now. Notes for the ledger.
+    pub fn tick(&mut self, want: bool, act: bool, game_mode_on: bool) -> Vec<String> {
+        if want && !self.on && !game_mode_on {
+            self.on = true;
+            let list = powercfg(&["/list"]).unwrap_or_default();
+            let (active, target) = (parse_active(&list), pick_plan("high performance", &list));
+            let plan = match (&active, &target) {
+                (Some(a), Some(g)) if a != g && act && !self.dir.join(SAVED).exists() => {
+                    if std::fs::write(self.dir.join(SAVED), a).is_ok() && powercfg(&["/setactive", g]).is_some() { self.ours = Some(g.clone()); ", power plan switched to High performance" }
+                    else { let _ = std::fs::remove_file(self.dir.join(SAVED)); ", could not switch power plan" }
+                }
+                _ => "",
+            };
+            return vec![format!("peak mode: on, you are away for a while{}; Ferryman's jobs are not eased", plan)];
+        }
+        if !want && self.on { return self.stop(act, "you are back"); }
+        Vec::new()
+    }
+
+    pub fn stop(&mut self, act: bool, why: &str) -> Vec<String> {
+        if !self.on { return Vec::new(); }
+        self.on = false;
+        let mut msg = format!("peak mode: off ({})", why);
+        if let Some(ours) = self.ours.take() {
+            let saved = std::fs::read_to_string(self.dir.join(SAVED)).unwrap_or_default().trim().to_string();
+            let active = powercfg(&["/list"]).and_then(|l| parse_active(&l));
+            if act && !saved.is_empty() && active.as_deref() == Some(ours.as_str()) && powercfg(&["/setactive", &saved]).is_some() { msg.push_str(", power plan put back"); }
+            let _ = std::fs::remove_file(self.dir.join(SAVED));
+        }
+        vec![msg]
+    }
+}
+
+#[cfg(test)]
+mod peak_tests {
+    use super::*;
+    #[test]
+    fn peak_needs_away_fresh_and_a_long_window() {
+        let st = |present: bool, upd: f64, start: f64, exp: f64| format!("{{\"updated_at\":{},\"present\":{},\"forecast\":[{{\"start\":{},\"expected_secs\":{},\"confidence\":0.9}}]}}", upd, present, start, exp);
+        let now = 100_000.0;
+        assert!(peak_window(&st(false, now - 30.0, now, 8.0 * 3600.0), now));
+        assert!(!peak_window(&st(true, now - 30.0, now, 8.0 * 3600.0), now), "present");
+        assert!(!peak_window(&st(false, now - 500.0, now, 8.0 * 3600.0), now), "stale file");
+        assert!(!peak_window(&st(false, now - 30.0, now, 3600.0), now), "window too short");
+        assert!(!peak_window(&st(false, now - 30.0, now + 4.0 * 3600.0, 8.0 * 3600.0), now), "window not started");
+        assert!(!peak_window("{\"updated_at\":99990,\"present\":false,\"forecast\":[]}", now));
+    }
+}
+
 #[cfg(test)]
 mod perf_tests {
     use super::*;

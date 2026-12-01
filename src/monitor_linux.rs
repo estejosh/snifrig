@@ -195,6 +195,7 @@ pub fn run() {
         }
         _ => {}
     }
+    crate::machinestate::start(dir.clone());
     let mut prev = None;
     loop {
         if let Some(l) = look(&mut prev) { write_status(&dir, now(), &l); }
