@@ -675,17 +675,20 @@ impl App {
         let busy = self.toast.lock().unwrap().as_ref().map_or(false, |t| t.2.elapsed() < Duration::from_secs(3));
         if pending.is_empty() && sugg.is_empty() && !busy { ctx.send_viewport_cmd(egui::ViewportCommand::Close); return; }
         egui::CentralPanel::default().frame(egui::Frame::new().fill(BG).stroke(Stroke::new(1.0, ACCENT)).inner_margin(Margin::same(14))).show(ctx, |ui| {
-            let head = ui.horizontal(|ui| {
-                if let Some(t) = &self.logo { ui.add(egui::Image::new(t).fit_to_exact_size(Vec2::splat(26.0))); }
-                ui.label(bold("snifrig needs your OK", 16.0).color(TEXT));
+            // The drag handle is the logo and title only: laid over the whole header it sat on
+            // top of the buttons and ate their clicks.
+            let grip = ui.horizontal(|ui| {
+                let logo = self.logo.as_ref().map(|t| ui.add(egui::Image::new(t).fit_to_exact_size(Vec2::splat(26.0))).rect);
+                let title = ui.label(bold("snifrig needs your OK", 16.0).color(TEXT)).rect;
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if ui.button("\u{d7}").on_hover_text("Close; ask again later").clicked() { ctx.send_viewport_cmd(egui::ViewportCommand::Close); }
                     if ui.small_button("Open snifrig").clicked() {
                         let _ = std::process::Command::new(std::env::current_exe().unwrap_or_default()).arg("--dir").arg(&self.dir).spawn();
                     }
                 });
-            }).response;
-            if ui.interact(head.rect, egui::Id::new("drag"), egui::Sense::drag()).drag_started() { ctx.send_viewport_cmd(egui::ViewportCommand::StartDrag); }
+                logo.map_or(title, |l| l.union(title))
+            }).inner;
+            if ui.interact(grip, egui::Id::new("drag"), egui::Sense::drag()).drag_started() { ctx.send_viewport_cmd(egui::ViewportCommand::StartDrag); }
             ui.add_space(4.0);
             egui::ScrollArea::vertical().auto_shrink([false, false]).max_height(ui.available_height() - 34.0).show(ui, |ui| {
                 for p in pending.iter().take(10) { self.pending_card(ui, p, true); ui.add_space(4.0); }

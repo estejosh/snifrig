@@ -656,6 +656,13 @@ fn start_guard(dir: std::path::PathBuf) {
             let procs = sys::snapshot(&mut buf);
             let Some(p) = procs.iter().find(|x| x.pid == now_fg.pid) else { continue };
             if guard::is_system(&p.name) { continue; }
+            // A dialog, picker or window your own app opened is you asking for it.
+            let prev_name = procs.iter().find(|x| x.pid == prev.pid).map(|x| x.name.clone()).unwrap_or_default();
+            let owner_pid = guard::window_pid(guard::owner(now_fg.hwnd));
+            let mut ancestors = Vec::new();
+            let mut a = p.ppid;
+            while a != 0 && ancestors.len() < 8 && !ancestors.contains(&a) { ancestors.push(a); a = procs.iter().find(|x| x.pid == a).map(|x| x.ppid).unwrap_or(0); }
+            if guard::from_your_app(&prev_name, prev.pid, &p.name, owner_pid, &ancestors) { continue; }
             let t = now_unix();
             if t - rules_at > 30.0 { rules_set = rules::load(&dir); rules_at = t; }
             // Who did it: for a console window, the newest console program; then a task, if one launched it.
