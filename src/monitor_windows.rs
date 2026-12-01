@@ -30,6 +30,7 @@ mod gpu_throttle;
 mod dupes;
 mod cpuhog;
 mod wslwatch;
+mod loads;
 mod slowdown;
 mod report;
 #[path = "../fixer/src/os_ext.rs"]
@@ -149,9 +150,9 @@ fn disks() -> Vec<(String, f64, f64)> {
 }
 
 // ---------- time series ----------
-struct Series { v: VecDeque<(f64, f64)>, last_seen: u64, last_alert: f64 }
+struct Series { v: VecDeque<(f64, f64)>, last_seen: u64, last_alert: f64, learned: bool }
 impl Series {
-    fn new() -> Self { Series { v: VecDeque::new(), last_seen: 0, last_alert: 0.0 } }
+    fn new() -> Self { Series { v: VecDeque::new(), last_seen: 0, last_alert: 0.0, learned: false } }
     fn push(&mut self, t: f64, x: f64, cycle: u64) {
         if self.v.len() >= CAP { self.v.pop_front(); }
         self.v.push_back((t, x));
@@ -290,6 +291,8 @@ struct Mon {
     cpu_t: f64,
     cpuhog: cpuhog::CpuHogs,
     wsl: wslwatch::WslWatch,
+    /// Sizes AI apps load their models to, learned, so a load is not called a leak.
+    loads: loads::Loads,
     busy_streak: u32,
     total_cpu_pct: Option<f64>,
     t0: Instant,
@@ -304,7 +307,7 @@ impl Mon {
 
     fn new_inner(dir: PathBuf, interval: f64, quiet: bool) -> Self {
         Mon {
-            issues: load_issues(&dir), dir, interval, base_interval: interval, buf: vec![0u8; 1 << 20], cycle: 0, series: HashMap::new(), cool: HashMap::new(),
+            issues: load_issues(&dir), loads: loads::Loads::open(&dir), dir, interval, base_interval: interval, buf: vec![0u8; 1 << 20], cycle: 0, series: HashMap::new(), cool: HashMap::new(),
             prev_alloc: HashMap::new(), tag_live: HashMap::new(), young: Vec::new(), top_tags: Vec::new(),
             own_cpu: VecDeque::new(), last_own: None, base: None, base_threads: 0, quiet,
             last_alert_t: 0.0, last_alert_msg: String::new(), alert_times: VecDeque::new(), spawner: String::new(), last_burst: -1e9, rebase: false,
@@ -463,15 +466,29 @@ impl Mon {
                 else if k == "g:paged" || k == "g:nonpaged" { (100.0, "MB/h", "kernel pool") }
                 else if k == "g:commit" { (1024.0, "MB/h", "committed memory") }
                 else { continue };
+            let prog = k.strip_prefix("pm:").and_then(|x| x.rsplit_once('#')).map(|x| x.0.to_string());
+            if let Some(p) = &prog {
+                let rose = matches!((s.v.front(), s.v.back()), (Some(a), Some(b)) if b.1 - a.1 >= 1024.0);
+                if !s.learned && rose {
+                    if let Some(mb) = loads::settled(&s.v.iter().cloned().collect::<Vec<_>>()) {
+                        s.learned = true;
+                        self.loads.learn(p, mb);
+                        self.loads.save(&self.dir);
+                    }
+                }
+            }
             if t - s.last_alert < REALERT_SECS { continue; }
             if let Some((slope, up, n, cur)) = s.trend(60) {
                 if slope >= thr && up >= 0.7 {
                     s.last_alert = t;
+                    // A size this program has loaded its models to before: not a leak.
+                    if prog.as_deref().is_some_and(|p| self.loads.known(p, cur).is_some()) { continue; }
                     let mut m = format!("{} {} growing {:.0} {} (now {:.0}, {} samples, {:.0}% steps up).", what, k, slope, unit, cur, n, up * 100.0);
                     if let Some(tg) = k.strip_prefix("tag:") {
                         m.push(' '); m.push_str(tag_hint(tg));
                         if let Some(l) = self.tag_live.get(tg) { m.push_str(&format!(" Live allocations: {}.", l)); }
                     }
+                    if prog.is_some() && slope >= 5_000.0 { m.push_str(" If this is an AI app loading its models, snifrig learns its size once it levels off and stops calling it a leak."); }
                     m.push_str(&format!(" Spawn rate {:.0} procs/min. Parents of newest processes: {}.", spawn, young));
                     out.push((k.clone(), m));
                 }

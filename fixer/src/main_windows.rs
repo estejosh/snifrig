@@ -640,11 +640,15 @@ fn start_guard(dir: std::path::PathBuf) {
         let mut rules_at = 0.0f64;
         let mut rules_set = rules::load(&dir);
         let mut today: std::collections::HashMap<String, (f64, u32)> = std::collections::HashMap::new();
+        // Windows that have been in front before: one coming back is you switching, never a pop-up.
+        let mut seen: std::collections::HashSet<isize> = std::collections::HashSet::from([last.hwnd]);
         loop {
             std::thread::sleep(std::time::Duration::from_millis(120));
             let Some(now_fg) = guard::foreground() else { continue };
             if now_fg.hwnd == last.hwnd { continue; }
             let prev = std::mem::replace(&mut last, now_fg.clone());
+            if seen.len() > 5000 { seen.clear(); } // ponytail: never pruned per window; 5000 is days of windows
+            if !seen.insert(now_fg.hwnd) { continue; }
             if prev.hwnd == 0 || prev.pid == now_fg.pid { continue; }
             let idle_ms = sys::idle_secs() * 1000.0;
             if guard::user_caused(idle_ms, guard::switch_key_down(), guard::cursor_over(now_fg.hwnd)) { continue; }
@@ -683,7 +687,7 @@ fn start_guard(dir: std::path::PathBuf) {
             // Told to stay out of the way: put you back right away.
             if let guard::Culprit::App(a) = &culprit {
                 if rules::rule_no_focus(&rules_set, &a.to_lowercase()) {
-                    if guard::give_back(prev.hwnd, now_fg.hwnd) { last = prev.clone(); }
+                    if guard::give_back(prev.hwnd, now_fg.hwnd) { last = prev.clone(); seen.remove(&now_fg.hwnd); }
                     let m = format!("kept {} from taking the screen (back to {})", a, if prev.title.is_empty() { "what you were doing".to_string() } else { prev.title.clone() });
                     ledger::record(&dir, &snifrig_fix::Alert { t: String::new(), key: "guard:popup".into(), msg: m.clone() }, &Action::Report, None, "done", &m);
                     continue;
@@ -1763,6 +1767,23 @@ fn dismiss(dir: &Path, id: &str) -> Result<String, String> {
     Ok(format!("dismissed {} on {}", item.action, item.name))
 }
 
+/// One rule hit at `now` against its (hour start, hits since) entry. Some(n): log this hit,
+/// noting n folded hits from the hour before. None: fold it into the count.
+// ponytail: the count of the last hour is lost if the program never matches again; fine for a log.
+fn hourly_hit(e: &mut (f64, u32), now: f64) -> Option<u32> {
+    if now - e.0 >= 3600.0 { let more = e.1; *e = (now, 0); Some(more) } else { e.1 += 1; None }
+}
+
+#[test]
+fn rule_hits_fold_into_an_hourly_count() {
+    let mut e = (0.0, 0);
+    assert_eq!(hourly_hit(&mut e, 10_000.0), Some(0));
+    assert_eq!(hourly_hit(&mut e, 10_030.0), None);
+    assert_eq!(hourly_hit(&mut e, 10_060.0), None);
+    assert_eq!(hourly_hit(&mut e, 13_700.0), Some(2));
+    assert_eq!(hourly_hit(&mut e, 13_701.0), None);
+}
+
 /// Record what the rule enforcer did. `acting` false means dry run: logged as "would".
 fn log_enf(dir: &Path, applied: Vec<rules::Applied>, acting: bool) {
     for a in applied {
@@ -1791,6 +1812,23 @@ fn log_enf(dir: &Path, applied: Vec<rules::Applied>, acting: bool) {
                     (Ok(()), true) => ("done", format!("rule: {}", a.note)),
                     (Err(e), true) => ("failed", format!("rule: {}: {}", a.note, e)),
                 };
+                // Short-lived programs (git, schtasks) match a rule many times a minute: log the
+                // first hit each hour and fold the rest into a count. Failures are always logged.
+                if status != "failed" {
+                    static HITS: std::sync::Mutex<Option<std::collections::HashMap<String, (f64, u32)>>> = std::sync::Mutex::new(None);
+                    let mut g = HITS.lock().unwrap_or_else(|e| e.into_inner());
+                    let hits = g.get_or_insert_with(Default::default);
+                    let now = now_unix();
+                    let e = hits.entry(format!("{}|{}|{}", a.name.to_lowercase(), status, a.note)).or_insert((0.0, 0));
+                    match hourly_hit(e, now) {
+                        None => continue,
+                        Some(more) if more > 0 => {
+                            ledger::record(dir, &alert, &Action::LowerPriority, Some(&t), status, &format!("{} (and {} more times in the hour before)", note, more));
+                            continue;
+                        }
+                        Some(_) => {}
+                    }
+                }
                 ledger::record(dir, &alert, &Action::LowerPriority, Some(&t), status, &note);
             }
         }
