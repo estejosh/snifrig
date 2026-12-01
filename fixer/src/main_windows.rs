@@ -2248,6 +2248,7 @@ fn watch(dir: &Path) {
     gov.set_rules(rule_set.clone());
     let mut enf = rules::Enforcer::new(extra);
     let mut sugg = rules::suggestions(dir);
+    let mut mem_eased: std::collections::HashSet<u32> = std::collections::HashSet::new();
     let stop = dir.join("stop-fix");
     let (mut n, mut last_key, mut last_write) = (0u64, String::new(), 0.0f64);
     let mut learner = Learner::load(dir);
@@ -2408,6 +2409,34 @@ fn watch(dir: &Path) {
         }
         let mode = ledger::read_mode(dir);
         let paused = now_unix() < ledger::paused_until(dir);
+        // Memory easing, every 10 s in auto mode: big background programs get a low memory
+        // priority while you are at the keyboard, and their normal one back when you step away.
+        if n % 10 == 0 {
+            use snifrig_fix::memease;
+            let active = mode == Mode::Auto && !paused && sys::idle_secs() < memease::ACTIVE_SECS;
+            let fg = snifrig_fix::guard::foreground().map(|f| f.pid).unwrap_or(0);
+            let mut b = Vec::new();
+            let procs = sys::snapshot(&mut b);
+            let list: Vec<(u32, &str, u64)> = procs.iter().map(|p| (p.pid, p.name.as_str(), p.private)).collect();
+            let want: std::collections::HashSet<u32> = memease::pick(&list, fg, active, |nm| rules::rule_keeps(&rule_set, &nm.to_lowercase())).into_iter().collect();
+            for pid in mem_eased.clone() {
+                if want.contains(&pid) { continue; }
+                mem_eased.remove(&pid);
+                if let Some(p) = procs.iter().find(|p| p.pid == pid) {
+                    if sys::set_memory_priority(pid, memease::NORMAL).is_ok() {
+                        note(dir, "mem:ease", "done", &format!("{} has its normal memory priority back", p.name));
+                    }
+                }
+            }
+            let new: Vec<&sys::Proc> = procs.iter().filter(|p| want.contains(&p.pid) && !mem_eased.contains(&p.pid)).collect();
+            for p in new {
+                mem_eased.insert(p.pid); // tried once per run, so a failure is logged once
+                match sys::set_memory_priority(p.pid, memease::LOW) {
+                    Ok(()) => note(dir, "mem:ease", "done", &format!("{} holds {:.1} GB in the background while you use the PC: low memory priority, so Windows keeps your apps in RAM first", p.name, p.private as f64 / 1073741824.0)),
+                    Err(e) => note(dir, "mem:ease", "failed", &format!("could not lower the memory priority of {}: {}", p.name, e)),
+                }
+            }
+        }
         // Crash guard: every 2 s, in every mode but off and paused, even during an impact test.
         // It acts in ask and auto (freezing is undone with one click); dry run only logs.
         if n % 2 == 0 && mode != Mode::Off && !paused {
