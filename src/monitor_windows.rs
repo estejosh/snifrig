@@ -927,7 +927,10 @@ fn install(dir: &PathBuf, given: Option<String>) {
     // The Ferryman dashboard finds this app by its manifest (Ferryman app protocol). Write it
     // beside the data so the user's Ferryman can add it with no setup; the monitor also serves
     // it at /.well-known/ferryman-app.json while it runs.
-    let _ = fs::write(dir.join("ferryman-app.json"), include_str!("../ferryman-app.json"));
+    if let Err(e) = fs::write(dir.join("ferryman-app.json"), include_str!("../ferryman-app.json")) {
+        eprintln!("Could not write the Ferryman app manifest: {}", e);
+        std::process::exit(1);
+    }
     let here = match std::env::current_exe() { Ok(p) => p, Err(_) => { eprintln!("cannot find own location"); std::process::exit(1) } };
     let sd = here.parent().map(|p| p.to_path_buf()).unwrap_or_default();
     let bin = dir.join("bin");

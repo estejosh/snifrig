@@ -105,14 +105,14 @@ fn assess(dir: &Path) -> Assessment {
     let severity = json_num(&st, "severity");
     let level = json_str(&st, "level");
     let slow = severity >= 1 || level == "alert";
-    let headline = json_str(&st, "headline");
-    let head = if headline.is_empty() { "A little slow right now.".into() } else { headline };
+    // The dashboard status is unauthenticated; headlines can contain process names.
+    let head = "PC is running slowly";
     let fixes = format!("{} change{} waiting for your OK", needs_you, if needs_you == 1 { "" } else { "s" });
     let (state, summary) = if needs_you > 0 {
-        let s = if slow { format!("{}. {}.", head, fixes) } else { format!("PC is fine. {}.", fixes) };
+        let s = if slow { format!("{}; {}.", head, fixes) } else { format!("PC is fine; {}.", fixes) };
         ("warn", s)
     } else if slow {
-        ("warn", head)
+        ("warn", format!("{}.", head))
     } else {
         ("ok", "PC is fine.".into())
     };
