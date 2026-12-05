@@ -831,6 +831,11 @@ pub fn run() {
     let _ = fs::remove_file(dir.join("stop")); // a stale stop request must not kill a fresh start
     let interval: f64 = flag("--interval").and_then(|s| s.parse().ok()).unwrap_or(60.0f64).max(1.0);
     let max_cycles: u64 = flag("--cycles").and_then(|s| s.parse().ok()).unwrap_or(u64::MAX);
+    // The Ferryman dashboard reaches snifrig through this loopback status page (app protocol).
+    let port = flag("--port").and_then(|s| s.parse().ok())
+        .or_else(|| std::env::var("SNIFRIG_PORT").ok().and_then(|s| s.parse().ok()))
+        .unwrap_or(crate::status_page::PORT);
+    crate::status_page::start(dir.clone(), port);
     let mut m = Mon::new(dir.clone(), interval, false);
     let mut next_at = Instant::now();
     let mut k: u64 = 0;
@@ -919,6 +924,10 @@ fn start_menu_shortcut(target: &PathBuf, create: bool) {
 
 fn install(dir: &PathBuf, given: Option<String>) {
     if !ensure_accepted(dir, given) { std::process::exit(1); }
+    // The Ferryman dashboard finds this app by its manifest (Ferryman app protocol). Write it
+    // beside the data so the user's Ferryman can add it with no setup; the monitor also serves
+    // it at /.well-known/ferryman-app.json while it runs.
+    let _ = fs::write(dir.join("ferryman-app.json"), include_str!("../ferryman-app.json"));
     let here = match std::env::current_exe() { Ok(p) => p, Err(_) => { eprintln!("cannot find own location"); std::process::exit(1) } };
     let sd = here.parent().map(|p| p.to_path_buf()).unwrap_or_default();
     let bin = dir.join("bin");

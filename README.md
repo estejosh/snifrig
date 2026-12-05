@@ -56,6 +56,10 @@ Output of `snifrig --help`:
 
 Options: `--dir PATH`, `--cycles N`, `--accept-license UFL-3.7` (or env `SNIFRIG_ACCEPT_LICENSE`).
 
+## Status page
+
+While snifrig runs, a small read-only status page is served at `http://127.0.0.1:8979/` (loopback only; nothing off this PC can reach it). It reports the current state in one plain sentence and how many fixes wait for your OK, so the [Ferryman](https://github.com/estejosh/ferryman) dashboard's Apps page can show snifrig in one click. The manifest lives at the repo root as `ferryman-app.json` and is served at `/.well-known/ferryman-app.json`; the installer also writes it beside your data. The JSON status endpoint is `/ferryman/status`. Change the port with `--port` or the `SNIFRIG_PORT` environment variable.
+
 ## The snifrig window
 
 Double-click the tray icon, pick Open snifrig, or find snifrig in the Start menu. The window shows what is slowing the PC, what snifrig fix eased or wants your OK for, and every fixer setting (governor, app rules, performance mode, mode and pause) with no text files to edit. It only runs while it is open.
@@ -85,6 +89,7 @@ Windows 10/11 x64. macOS and Linux versions are planned and need their own probe
 ## Privacy
 
 snifrig makes no network connection unless you set a webhook with `snifrig webhook URL`, and then it only posts alerts to that URL.
+While it runs it also listens on `127.0.0.1` only (a loopback address that nothing off this PC can reach) for a read-only status page; see [Status page](#status-page).
 Everything else stays on your computer in `%LOCALAPPDATA%\snifrig`.
 
 ## Fixer

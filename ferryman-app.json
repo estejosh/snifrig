@@ -1,0 +1,15 @@
+{
+  "ferryman_app": 1,
+  "apps": [
+    {
+      "id": "snifrig-status",
+      "name": "Snifrig",
+      "project": "snifrig",
+      "description": "What is slowing this PC down, and what snifrig fixed or wants your OK for.",
+      "url": "http://127.0.0.1:8979/",
+      "status": "/ferryman/status",
+      "embed": false,
+      "walled": false
+    }
+  ]
+}

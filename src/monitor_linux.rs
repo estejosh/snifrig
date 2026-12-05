@@ -196,6 +196,11 @@ pub fn run() {
         _ => {}
     }
     crate::machinestate::start(dir.clone());
+    // The Ferryman dashboard reaches snifrig through this loopback status page (app protocol).
+    let port = flag("--port").and_then(|s| s.parse().ok())
+        .or_else(|| std::env::var("SNIFRIG_PORT").ok().and_then(|s| s.parse().ok()))
+        .unwrap_or(crate::status_page::PORT);
+    crate::status_page::start(dir.clone(), port);
     let mut prev = None;
     loop {
         if let Some(l) = look(&mut prev) { write_status(&dir, now(), &l); }

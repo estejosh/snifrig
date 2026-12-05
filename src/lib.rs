@@ -13,6 +13,7 @@ macro_rules! print { ($($t:tt)*) => {{ use std::io::Write as _; let _ = write!(s
 pub mod queue;
 pub mod probe;
 pub mod machinestate;
+pub mod status_page;
 
 #[cfg(windows)]
 #[path = "monitor_windows.rs"]
