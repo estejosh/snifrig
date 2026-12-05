@@ -292,6 +292,8 @@ fn run(dir: &Path) {
             let s = Instant::now();
             std::thread::sleep(Duration::from_millis(500));
             over = over.max(s.elapsed().as_secs_f64() * 1000.0 - 500.0);
+            // Away flips to present within ~2 s of input, whatever the cadence (one cheap idle read per step).
+            if !present && probe::idle_secs() < 2.0 { break; }
         }
         lag = over.max(0.0);
     }
