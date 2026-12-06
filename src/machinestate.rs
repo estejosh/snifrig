@@ -1,7 +1,7 @@
-//! The machine state file: what Ferryman reads to schedule heavy work. Free monitor, every user.
-//! snifrig only reports; it never starts or stops jobs.
+//! The machine state file: what Ferryman reads to schedule heavy work. Free monitor, but written
+//! only on a PC with a Ferryman folder (a fleet feature). snifrig only reports; it never starts or stops jobs.
 //!
-//! `<ferry root>/state/machine/<host>.json` (root from `ferry root show`; the snifrig data dir when
+//! `<ferry root>/state/machine/<host>.json` (root from `ferry root show`; nothing is written when
 //! there is none), written atomically (temp + rename), plus a copy `machine.json` in the data dir
 //! for the fixer. Cadence: every 60 s; every 2 s while a heavy job runs (a snifrig queue `.run`
 //! ticket, or a job in Ferryman's grants.jsonl). Fields:
@@ -279,8 +279,14 @@ fn run(dir: &Path) {
         let snap = Snap { t, present, reason, idle, cpu: cpu.pct(), ram_free, commit, vram_free: vram_free(&std::fs::read_to_string(dir.join("gpu.json")).unwrap_or_default(), t),
             paging: sl.iter().any(|s| s.0 == "paging"), paging_rate: rate, slow: sl, forecast: fc.clone(), input_lag: lag, app_resp: probe::app_ping_ms() };
         let text = render(&snap);
-        if atomic_write(&out_dir.join(format!("{}.json", host)), &text).is_err() { out_dir = state_dir(dir); let _ = atomic_write(&out_dir.join(format!("{}.json", host)), &text); }
-        let _ = atomic_write(&dir.join("machine.json"), &text);
+        // A fleet feature: written only when this PC has a Ferryman folder. Without one nothing is
+        // written, so the fixer's peak mode (which reads machine.json) stays off for everyone else.
+        if out_dir != dir {
+            if atomic_write(&out_dir.join(format!("{}.json", host)), &text).is_err() { out_dir = state_dir(dir); }
+            let _ = atomic_write(&dir.join("machine.json"), &text);
+        } else {
+            let _ = std::fs::remove_file(dir.join("machine.json"));
+        }
         // After the first write: `ferry root show` can take seconds. Looked up again every 10 min until found.
         if out_dir == dir && t - resolved >= 600.0 { out_dir = state_dir(dir); resolved = t; }
         let m = (t / 60.0) as i64;
