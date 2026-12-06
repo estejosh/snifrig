@@ -10,3 +10,6 @@ integrations/claude-desktop/*.mcpb
 # PRIVATE SIGNING KEY. None of it belongs in the work repository - committing
 # .ferryman/keys would publish an identity every machine in your fleet trusts.
 /.ferryman/
+
+# The private handoff lives in the project folder (_project/HANDOFF.md), not in this public repo.
+docs/HANDOFF.md

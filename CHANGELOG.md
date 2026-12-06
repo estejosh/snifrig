@@ -12,6 +12,21 @@ All notable changes to snifrig are listed here.
 
 ## Unreleased
 
+Everything on main since 0.4.0-beta.2, for 0.4.0-beta.3.
+
+- Status page for the Ferryman dashboard: a read-only page on `127.0.0.1:8979` with `/ferryman/status` and `/.well-known/ferryman-app.json` (`ferryman-app.json` at the repo root; the installer writes it beside your data).
+- Machine state file for Ferryman (presence, load, slowdowns, a 24 h away forecast) written by the free monitor; it flips to present within about 2 s of input. Peak mode in the fixer while you are away.
+- Model loads: an AI app that climbs to the size of its models and levels off is learned after two such climbs and no longer called a leak. Growing past that size is still reported.
+- Memory easing (fixer, auto mode): big background programs get a low memory priority while you are at the keyboard, and their normal one back when you step away.
+- Pop-up guard: dialogs, file pickers and windows your own app opened are left alone; a window you already used is never snapped back. The OK window's buttons are no longer covered by its drag handle.
+- Logs: rule hits on short-lived programs are logged once an hour with a count; a day-by-day `logs\summary.tsv` outlives the 30-day archives.
+- Program review: needed, in use, game, probably not needed, not sure yet. Commit 5958af1 repeats the message of 750095d by mistake: it adds stale build output cleanup (`build-cleanup.txt`), not a second program review.
+- Cards say what a program is, who starts it, and the numbers.
+- Heavy-work line: `snifrig can-i-start`, `run` and `queue`.
+- Whole-system guard: crash guard, drive health, disk, space, network and GPU guards, watchdogs. Low disk space is warned about earlier, once per drive.
+- Field reports go to the report webhook; rule requests work from any session; 30 days of logs.
+- Impact compares like with like (at the PC vs away) and reports worse as worse.
+- Linux: the core monitor builds and is tested on Linux in CI.
 - Enforcer: caps the CPU and memory of fleet jobs that exceed what Ferryman granted while the PC slows (and lifts the cap after), holds ungranted heavy processes to the background share, keeps Josh's reserve out of every grant, and names the app that is slowing the PC. See `docs/ENFORCE.md`.
 - Build tools (cargo, rustc, git, link, ...) are reported, never offered for ending.
 - A rule that is refused (never-touch list) is logged once per run instead of every few seconds.
@@ -46,9 +61,6 @@ This is a beta. The installer is not code-signed yet. Report problems to helpmea
 - Monitor: looks inside WSL, detects pileups of identical processes that never exit.
 - Never ends apps in use. snifrig eases; ending or restarting asks first.
 - snifrig-mcp server for AI clients. Alerts to Telegram via n8n (recipe in `integrations/n8n`).
-
-## Unreleased
-
 - snifrig app: a real window for everything. Overview (live CPU, memory, GPU and graphics memory, what slows the PC, apps eased in the background with Put back, fixes waiting for your OK with Approve and Dismiss, busiest apps with Make a rule), Governor settings with sliders and a live CPU chart, App rules editor (pick a running app, priority, efficiency, disk and memory priority, core picker, CPU limit, copies, governor and game options, suggestions), Performance mode (power plan, games snifrig knows), Activity log with filters and a 24 h memory chart, Report, Settings (fixer mode, license, local brain, data folder). Opens from the tray (double-click or Open snifrig) and the Start menu. Runs only while open.
 
 ## 0.3.0 - 2026-10-11
