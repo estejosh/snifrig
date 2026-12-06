@@ -14,6 +14,9 @@ pub mod queue;
 pub mod probe;
 pub mod machinestate;
 pub mod status_page;
+pub mod loads;
+pub mod leak;
+pub mod bench;
 
 #[cfg(windows)]
 #[path = "monitor_windows.rs"]

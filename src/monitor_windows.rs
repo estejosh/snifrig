@@ -17,11 +17,9 @@ extern "system" {
     fn NtQuerySystemInformation(class: u32, buf: *mut u8, len: u32, ret: *mut u32) -> i32;
 }
 
-const CAP: usize = 1440; // samples kept per series (24h at 60s)
 const MAX_BUF: usize = 64 << 20;
 const JSONL_CAP: u64 = 1 << 20;
 const ALERT_CAP: u64 = 256 << 10;
-const REALERT_SECS: f64 = 2.0 * 3600.0;
 const MB: f64 = 1048576.0;
 
 pub mod notice;
@@ -30,7 +28,10 @@ mod gpu_throttle;
 mod dupes;
 mod cpuhog;
 mod wslwatch;
-mod loads;
+use crate::loads;
+use crate::leak::{self, Series, REALERT_SECS};
+#[cfg(test)]
+use crate::leak::CAP;
 mod slowdown;
 mod report;
 #[path = "../fixer/src/os_ext.rs"]
@@ -147,34 +148,6 @@ fn disks() -> Vec<(String, f64, f64)> {
         }
     }
     v
-}
-
-// ---------- time series ----------
-struct Series { v: VecDeque<(f64, f64)>, last_seen: u64, last_alert: f64, learned: bool }
-impl Series {
-    fn new() -> Self { Series { v: VecDeque::new(), last_seen: 0, last_alert: 0.0, learned: false } }
-    fn push(&mut self, t: f64, x: f64, cycle: u64) {
-        if self.v.len() >= CAP { self.v.pop_front(); }
-        self.v.push_back((t, x));
-        self.last_seen = cycle;
-    }
-    /// (slope per hour, share of non-decreasing steps, points used, current value) over the last n points
-    fn trend(&self, n: usize) -> Option<(f64, f64, usize, f64)> {
-        let len = self.v.len();
-        let m = len.min(n);
-        if m < 10 { return None; }
-        let pts: Vec<(f64, f64)> = self.v.iter().skip(len - m).cloned().collect();
-        let t0 = pts[0].0;
-        if pts[m - 1].0 - t0 < 300.0 { return None; } // need at least 5 minutes of history, or short bursts look like leaks
-        let (mut sx, mut sy, mut sxx, mut sxy) = (0.0, 0.0, 0.0, 0.0);
-        for &(t, y) in &pts { let x = (t - t0) / 3600.0; sx += x; sy += y; sxx += x * x; sxy += x * y; }
-        let k = m as f64;
-        let den = k * sxx - sx * sx;
-        if den.abs() < 1e-12 { return None; }
-        let slope = (k * sxy - sx * sy) / den;
-        let up = pts.windows(2).filter(|w| w[1].1 >= w[0].1).count() as f64 / (m - 1) as f64;
-        Some((slope, up, m, pts[m - 1].1))
-    }
 }
 
 fn tag_hint(tag: &str) -> &'static str {
@@ -460,39 +433,18 @@ impl Mon {
         let mut young = self.young.iter().map(|(n, c)| format!("{}x{}", n, c)).collect::<Vec<_>>().join(", ");
         if !self.spawner.is_empty() && spawn >= 120.0 { young.push_str(". "); young.push_str(&self.spawner); }
         for (k, s) in self.series.iter_mut() {
-            let (thr, unit, what) = if k.starts_with("tag:") { (25.0, "MB/h", "kernel pool tag") }
-                else if k.starts_with("ph:") { (1500.0, "handles/h", "process handles") }
-                else if k.starts_with("pm:") { (200.0, "MB/h", "process private memory") }
-                else if k == "g:paged" || k == "g:nonpaged" { (100.0, "MB/h", "kernel pool") }
-                else if k == "g:commit" { (1024.0, "MB/h", "committed memory") }
-                else { continue };
-            let prog = k.strip_prefix("pm:").and_then(|x| x.rsplit_once('#')).map(|x| x.0.to_string());
-            if let Some(p) = &prog {
-                let rose = matches!((s.v.front(), s.v.back()), (Some(a), Some(b)) if b.1 - a.1 >= 1024.0);
-                if !s.learned && rose {
-                    if let Some(mb) = loads::settled(&s.v.iter().cloned().collect::<Vec<_>>()) {
-                        s.learned = true;
-                        self.loads.learn(p, mb);
-                        self.loads.save(&self.dir);
-                    }
-                }
+            let Some((_, unit, what)) = leak::rule(k) else { continue };
+            let (learned, hit) = leak::judge(k, s, &mut self.loads, t);
+            if learned { self.loads.save(&self.dir); }
+            let Some((slope, up, n, cur)) = hit else { continue };
+            let mut m = format!("{} {} growing {:.0} {} (now {:.0}, {} samples, {:.0}% steps up).", what, k, slope, unit, cur, n, up * 100.0);
+            if let Some(tg) = k.strip_prefix("tag:") {
+                m.push(' '); m.push_str(tag_hint(tg));
+                if let Some(l) = self.tag_live.get(tg) { m.push_str(&format!(" Live allocations: {}.", l)); }
             }
-            if t - s.last_alert < REALERT_SECS { continue; }
-            if let Some((slope, up, n, cur)) = s.trend(60) {
-                if slope >= thr && up >= 0.7 {
-                    s.last_alert = t;
-                    // A size this program has loaded its models to before: not a leak.
-                    if prog.as_deref().is_some_and(|p| self.loads.known(p, cur).is_some()) { continue; }
-                    let mut m = format!("{} {} growing {:.0} {} (now {:.0}, {} samples, {:.0}% steps up).", what, k, slope, unit, cur, n, up * 100.0);
-                    if let Some(tg) = k.strip_prefix("tag:") {
-                        m.push(' '); m.push_str(tag_hint(tg));
-                        if let Some(l) = self.tag_live.get(tg) { m.push_str(&format!(" Live allocations: {}.", l)); }
-                    }
-                    if prog.is_some() && slope >= 5_000.0 { m.push_str(" If this is an AI app loading its models, snifrig learns its size once it levels off and stops calling it a leak."); }
-                    m.push_str(&format!(" Spawn rate {:.0} procs/min. Parents of newest processes: {}.", spawn, young));
-                    out.push((k.clone(), m));
-                }
-            }
+            if leak::program(k).is_some() && slope >= 5_000.0 { m.push_str(" If this is an AI app loading its models, snifrig learns its size once it levels off and stops calling it a leak."); }
+            m.push_str(&format!(" Spawn rate {:.0} procs/min. Parents of newest processes: {}.", spawn, young));
+            out.push((k.clone(), m));
         }
         let due = |c: &HashMap<String, f64>, k: &str| t - c.get(k).copied().unwrap_or(0.0) >= REALERT_SECS;
         if g.avail_mb < 1024.0 && due(&self.cool, "avail") {

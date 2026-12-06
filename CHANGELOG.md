@@ -16,6 +16,7 @@ Everything on main since 0.4.0-beta.2, for 0.4.0-beta.3.
 
 - Status page for the Ferryman dashboard: a read-only page on `127.0.0.1:8979` with `/ferryman/status` and `/.well-known/ferryman-app.json` (`ferryman-app.json` at the repo root; the installer writes it beside your data).
 - Machine state file for Ferryman (presence, load, slowdowns, a 24 h away forecast) written by the free monitor; it flips to present within about 2 s of input. Peak mode in the fixer while you are away.
+- Leak test bench: four leaks (handles, private memory, spawn loop, Toke kernel pool) and four normal-day loads (model load, rustc build, a game, WSL start) replayed through the monitor's own leak rule and scored caught / missed / false alert; runs in CI (`cargo run --example bench` prints the table). `examples/leaker.rs` makes the same leaks for real on a test PC. Baseline: 3 of 4 caught (spawn loop missed), 3 false alerts (build commit, WSL start).
 - Model loads: an AI app that climbs to the size of its models and levels off is learned after two such climbs and no longer called a leak. Growing past that size is still reported.
 - Memory easing (fixer, auto mode): big background programs get a low memory priority while you are at the keyboard, and their normal one back when you step away.
 - Pop-up guard: dialogs, file pickers and windows your own app opened are left alone; a window you already used is never snapped back. The OK window's buttons are no longer covered by its drag handle.

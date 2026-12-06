@@ -1,0 +1,169 @@
+//! Leak test bench. Replays leaks and normal-day loads, one sample a minute shaped like what the
+//! monitor records, through the monitor's own leak rule (leak::judge), and scores each run:
+//! caught, missed, false alert. `cargo run --example bench` prints the table; examples/leaker.rs
+//! makes the same leaks for real on a test PC.
+//! ponytail: traces are modelled shapes, not recordings; swap in recorded cycles once the
+//! nightly run on beastly keeps them.
+
+use std::collections::HashMap;
+
+use crate::leak::{judge, Series};
+use crate::loads::Loads;
+
+/// One run: the series it feeds (value per minute, NaN = process not running) and, for a
+/// leak, the key prefix an alert must name to count as caught.
+pub struct Scenario { pub name: &'static str, pub leak: Option<&'static str>, pub series: Vec<(String, Vec<f64>)> }
+
+pub struct Outcome { pub name: &'static str, pub leak: Option<&'static str>, pub alerts: Vec<(String, u32)> }
+
+impl Outcome {
+    fn hits(&self, k: &str) -> bool { self.leak.is_some_and(|l| k.starts_with(l)) }
+    pub fn caught(&self) -> bool { self.alerts.iter().any(|a| self.hits(&a.0)) }
+    pub fn false_alerts(&self) -> usize { self.alerts.iter().filter(|a| !self.hits(&a.0)).count() }
+}
+
+pub fn run(sc: &Scenario) -> Outcome {
+    let t0 = 1.8e9; // unix time far from 0, like the monitor's clock
+    let (mut map, mut loads, mut alerts) = (HashMap::<String, Series>::new(), Loads::default(), Vec::new());
+    let n = sc.series.iter().map(|s| s.1.len()).max().unwrap_or(0);
+    for i in 0..n {
+        let t = t0 + i as f64 * 60.0;
+        for (k, v) in &sc.series {
+            match v.get(i) {
+                Some(x) if !x.is_nan() => map.entry(k.clone()).or_insert_with(Series::new).push(t, *x, i as u64),
+                _ => { map.remove(k); } // process gone: the monitor drops its series too
+            }
+        }
+        for (k, s) in map.iter_mut() {
+            if judge(k, s, &mut loads, t).1.is_some() { alerts.push((k.clone(), i as u32)); }
+        }
+    }
+    alerts.sort();
+    Outcome { name: sc.name, leak: sc.leak, alerts }
+}
+
+/// Small fixed-seed noise in [-1, 1), so every run scores the same.
+struct Noise(u64);
+impl Noise {
+    fn next(&mut self) -> f64 {
+        self.0 = self.0.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        (self.0 >> 11) as f64 / (1u64 << 52) as f64 - 1.0
+    }
+}
+
+/// `mins` samples of f(minute) plus noise of +-jitter; f returns NaN while the process is not running.
+fn trace(seed: u64, mins: usize, jitter: f64, f: impl Fn(f64) -> f64) -> Vec<f64> {
+    let mut r = Noise(seed);
+    (0..mins).map(|m| { let x = f(m as f64); x + r.next() * jitter }).collect()
+}
+
+fn s(k: &str, v: Vec<f64>) -> (String, Vec<f64>) { (k.to_string(), v) }
+
+/// Process alive from minute a (inclusive) to b (exclusive).
+fn alive(m: f64, a: f64, b: f64, x: f64) -> f64 { if m >= a && m < b { x } else { f64::NAN } }
+
+/// The four leaks M1 asks for and four normal-day loads. Leak rates match examples/leaker.rs defaults.
+pub fn scenarios() -> Vec<Scenario> {
+    const LEAK: usize = 180; // 3 hours
+    const DAY: usize = 360; // 6 hours
+    let h = |m: f64| m / 60.0;
+    vec![
+        Scenario { name: "leak: handles", leak: Some("ph:leaker.exe"), series: vec![
+            s("ph:leaker.exe#4100", trace(1, LEAK, 5.0, |m| 300.0 + 3000.0 * h(m))),
+            s("ph:explorer.exe#900", trace(2, LEAK, 30.0, |_| 2500.0)),
+        ]},
+        Scenario { name: "leak: private memory", leak: Some("pm:leaker.exe"), series: vec![
+            s("pm:leaker.exe#4200", trace(3, LEAK, 2.0, |m| 50.0 + 400.0 * h(m))),
+            s("pm:chrome.exe#1200", trace(4, LEAK, 40.0, |_| 800.0)),
+        ]},
+        // Children exit cleanly, so nothing piles up: only the spawn rate shows it.
+        Scenario { name: "leak: spawn loop", leak: Some("g:Proc_per_min"), series: vec![
+            s("g:Proc_per_min", trace(5, LEAK, 20.0, |_| 300.0)),
+            s("g:procs", trace(6, LEAK, 2.0, |_| 310.0)),
+            s("tag:Toke", trace(7, LEAK, 0.3, |_| 60.0)),
+        ]},
+        Scenario { name: "leak: kernel pool (Toke)", leak: Some("tag:Toke"), series: vec![
+            s("tag:Toke", trace(8, LEAK, 0.2, |m| 60.0 + 40.0 * h(m))),
+            s("g:paged", trace(9, LEAK, 3.0, |m| 900.0 + 40.0 * h(m))),
+            s("g:Proc_per_min", trace(10, LEAK, 5.0, |_| 30.0)),
+        ]},
+        // A model server loading checkpoints in chunks over 12 minutes, restarted twice.
+        Scenario { name: "normal: model load", leak: None, series: {
+            let load = |m: f64, a: f64| 300.0 + 20_000.0 * ((m - a).clamp(0.0, 12.0) / 3.0).floor() / 4.0;
+            vec![
+                s("pm:python.exe#5100", trace(11, DAY, 30.0, |m| alive(m, 0.0, 120.0, load(m, 10.0)))),
+                s("pm:python.exe#5101", trace(12, DAY, 30.0, |m| alive(m, 125.0, 240.0, load(m, 130.0)))),
+                s("pm:python.exe#5102", trace(13, DAY, 30.0, |m| alive(m, 245.0, 360.0, load(m, 250.0)))),
+            ]
+        }},
+        // cargo build twice: short-lived rustc and link.exe, commit swings, spawn rate up.
+        Scenario { name: "normal: rustc build", leak: None, series: {
+            let building = |m: f64| (60.0..90.0).contains(&m) || (200.0..230.0).contains(&m);
+            let mut v = vec![
+                s("g:commit", trace(14, DAY, 300.0, move |m| 18_000.0 + if building(m) { 2_000.0 + 4_000.0 * ((m % 6.0) / 6.0) } else { 0.0 })),
+                s("g:Proc_per_min", trace(15, DAY, 10.0, move |m| if building(m) { 150.0 } else { 20.0 })),
+                s("pm:cargo.exe#5300", trace(16, DAY, 5.0, |m| alive(m, 55.0, 235.0, 150.0))),
+            ];
+            for (i, a) in (60..87).step_by(3).chain((200..227).step_by(3)).enumerate() {
+                let a = a as f64;
+                v.push(s(&format!("pm:rustc.exe#{}", 6000 + i), trace(100 + i as u64, DAY, 10.0, move |m| alive(m, a, a + 3.0, 200.0 + 450.0 * (m - a)))));
+            }
+            v.push(s("pm:link.exe#6100", trace(17, DAY, 20.0, |m| alive(m, 85.0, 90.0, 1_000.0 + 400.0 * (m - 85.0)))));
+            v
+        }},
+        // Loads a level to 6 GB, then plays for hours with slow drift and level swaps.
+        Scenario { name: "normal: a game", leak: None, series: vec![
+            s("pm:game.exe#6500", trace(18, DAY, 60.0, |m| alive(m, 30.0, 330.0, if m < 33.0 { 2_000.0 * (m - 29.0) } else { 6_000.0 + 120.0 * h(m - 33.0) - 400.0 * (((m - 33.0) / 40.0).floor() % 2.0) }))),
+            s("ph:game.exe#6500", trace(19, DAY, 40.0, |m| alive(m, 30.0, 330.0, 3_500.0 + 600.0 * h(m - 30.0)))),
+            s("g:nonpaged", trace(20, DAY, 5.0, |_| 600.0)),
+        ]},
+        // WSL starts and the Linux page cache fills: vmmemWSL climbs to 8 GB and stays.
+        Scenario { name: "normal: WSL start", leak: None, series: vec![
+            s("pm:vmmemWSL#7000", trace(21, DAY, 20.0, |m| alive(m, 20.0, 360.0, 8_000.0 * (1.0 - (-(m - 20.0) / 6.0).exp())))),
+            s("g:commit", trace(22, DAY, 50.0, |m| 18_000.0 + if m >= 20.0 { 8_000.0 * (1.0 - (-(m - 20.0) / 6.0).exp()) } else { 0.0 })),
+        ]},
+    ]
+}
+
+/// The score table, one line per run, then the totals.
+pub fn table(out: &[Outcome]) -> String {
+    let mut t = String::new();
+    for o in out {
+        let verdict = match (o.leak, o.caught()) { (Some(_), true) => "caught", (Some(_), false) => "MISSED", (None, _) => "-" };
+        let first = o.alerts.iter().find(|a| o.hits(&a.0)).map(|a| format!(" after {} min", a.1)).unwrap_or_default();
+        let fa: Vec<String> = o.alerts.iter().filter(|a| !o.hits(&a.0)).map(|a| format!("{} @{}m", a.0, a.1)).collect();
+        t.push_str(&format!("{:<28} {:<6}{:<14} false alerts: {}{}\n", o.name, verdict, first, fa.len(), if fa.is_empty() { String::new() } else { format!(" ({})", fa.join(", ")) }));
+    }
+    let leaks = out.iter().filter(|o| o.leak.is_some()).count();
+    t.push_str(&format!("caught {} of {} leaks, missed {}, false alerts {}\n",
+        out.iter().filter(|o| o.caught()).count(), leaks, out.iter().filter(|o| o.leak.is_some() && !o.caught()).count(),
+        out.iter().map(|o| o.false_alerts()).sum::<usize>()));
+    t
+}
+
+#[cfg(test)]
+mod t {
+    use super::*;
+
+    #[test]
+    fn bench_scores() {
+        let out: Vec<Outcome> = scenarios().iter().map(run).collect();
+        println!("{}", table(&out));
+        let caught: Vec<&str> = out.iter().filter(|o| o.caught()).map(|o| o.name).collect();
+        assert_eq!(caught, ["leak: handles", "leak: private memory", "leak: kernel pool (Toke)"]);
+        // Baseline 6 Dec: spawn loop missed; build and WSL start raise 3 false alerts. M2 aims
+        // for 4 of 4 and 0: lower these numbers as it gets there, never raise them.
+        assert!(out.iter().map(|o| o.false_alerts()).sum::<usize>() <= 3);
+    }
+
+    #[test]
+    fn scoring_counts_caught_missed_and_false() {
+        let o = Outcome { name: "x", leak: Some("pm:a"), alerts: vec![("pm:a#1".into(), 9), ("pm:b#2".into(), 3)] };
+        assert!(o.caught());
+        assert_eq!(o.false_alerts(), 1);
+        let o = Outcome { name: "y", leak: None, alerts: vec![("g:commit".into(), 5)] };
+        assert!(!o.caught());
+        assert_eq!(o.false_alerts(), 1);
+        assert!(table(&[o]).ends_with("caught 0 of 0 leaks, missed 0, false alerts 1\n"));
+    }
+}

@@ -9,6 +9,8 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - run: cargo build --release
+      # Leak test bench: fails if a leak it caught is missed or false alerts go up.
+      - run: cargo test -p snifrig bench -- --nocapture
       - uses: actions/upload-artifact@v4
         with:
           name: snifrig-windows
