@@ -437,7 +437,11 @@ impl Mon {
             let (learned, hit) = leak::judge(k, s, &mut self.loads, t);
             if learned { self.loads.save(&self.dir); }
             let Some((slope, up, n, cur)) = hit else { continue };
-            let mut m = format!("{} {} growing {:.0} {} (now {:.0}, {} samples, {:.0}% steps up).", what, k, slope, unit, cur, n, up * 100.0);
+            let mut m = if unit == "procs/min" {
+                format!("{} {} held {:.0} {} for an hour (now {:.0}, {:.0}% of {} samples at 120 or more): processes are being started and ended in a loop.", what, k, slope, unit, cur, up * 100.0, n)
+            } else {
+                format!("{} {} growing {:.0} {} (now {:.0}, {} samples, {:.0}% steps up).", what, k, slope, unit, cur, n, up * 100.0)
+            };
             if let Some(tg) = k.strip_prefix("tag:") {
                 m.push(' '); m.push_str(tag_hint(tg));
                 if let Some(l) = self.tag_live.get(tg) { m.push_str(&format!(" Live allocations: {}.", l)); }

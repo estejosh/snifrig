@@ -149,11 +149,13 @@ mod t {
     fn bench_scores() {
         let out: Vec<Outcome> = scenarios().iter().map(run).collect();
         println!("{}", table(&out));
-        let caught: Vec<&str> = out.iter().filter(|o| o.caught()).map(|o| o.name).collect();
-        assert_eq!(caught, ["leak: handles", "leak: private memory", "leak: kernel pool (Toke)"]);
-        // Baseline 6 Dec: spawn loop missed; build and WSL start raise 3 false alerts. M2 aims
-        // for 4 of 4 and 0: lower these numbers as it gets there, never raise them.
-        assert!(out.iter().map(|o| o.false_alerts()).sum::<usize>() <= 3);
+        assert!(out.iter().filter(|o| o.leak.is_some()).all(Outcome::caught), "every leak caught");
+        // M2, 6 Dec: 4 of 4 caught, 0 false alerts (baseline was 3 of 4 and 3). Keep it there.
+        assert_eq!(out.iter().map(|o| o.false_alerts()).sum::<usize>(), 0, "no false alerts");
+        // Caught within the first hour of a leak.
+        for o in out.iter().filter(|o| o.leak.is_some()) {
+            assert!(o.alerts.iter().any(|a| o.hits(&a.0) && a.1 <= 60), "{} caught late", o.name);
+        }
     }
 
     #[test]
