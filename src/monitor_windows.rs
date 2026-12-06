@@ -791,7 +791,9 @@ pub fn run() {
     let port = flag("--port").and_then(|s| s.parse().ok())
         .or_else(|| std::env::var("SNIFRIG_PORT").ok().and_then(|s| s.parse().ok()))
         .unwrap_or(crate::status_page::PORT);
-    crate::status_page::start(dir.clone(), port);
+    if !crate::status_page::start(dir.clone(), port) {
+        eprintln!("snifrig: status page not started: 127.0.0.1:{} is taken (another snifrig, or set --port / SNIFRIG_PORT). Monitoring goes on.", port);
+    }
     let mut m = Mon::new(dir.clone(), interval, false);
     let mut next_at = Instant::now();
     let mut k: u64 = 0;
@@ -884,8 +886,8 @@ fn install(dir: &PathBuf, given: Option<String>) {
     // beside the data so the user's Ferryman can add it with no setup; the monitor also serves
     // it at /.well-known/ferryman-app.json while it runs.
     if let Err(e) = fs::write(dir.join("ferryman-app.json"), include_str!("../ferryman-app.json")) {
-        eprintln!("Could not write the Ferryman app manifest: {}", e);
-        std::process::exit(1);
+        // Optional: the dashboard can still find snifrig through its repo or the served copy.
+        eprintln!("Could not write the Ferryman app manifest (optional, install goes on): {}", e);
     }
     let here = match std::env::current_exe() { Ok(p) => p, Err(_) => { eprintln!("cannot find own location"); std::process::exit(1) } };
     let sd = here.parent().map(|p| p.to_path_buf()).unwrap_or_default();

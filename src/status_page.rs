@@ -4,6 +4,9 @@
 //!   /                            a small status page
 //!   /ferryman/status             {"state","summary","needs_you"} JSON, answered in well under 2 s
 //!   /.well-known/ferryman-app.json  the manifest (the repo-root ferryman-app.json, embedded)
+//! It answers only requests whose Host is 127.0.0.1:<port> or localhost:<port> (403 otherwise),
+//! so a web page cannot read it through DNS rebinding, and no route shows process or fix names:
+//! the page and the status carry a state, one plain sentence and a count.
 //! The monitor starts this in a background thread while it runs; it adds one blocked thread
 //! and handles each request inline, so it never trips the monitor's own self-guard.
 use std::io::{Read, Write};
@@ -63,29 +66,6 @@ fn hesc(s: &str) -> String {
     s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;")
 }
 
-/// The `"causes":["a","b"]` list from status.json, as plain strings.
-fn causes_from(s: &str) -> Vec<String> {
-    let Some(i) = s.find("\"causes\":[") else { return Vec::new() };
-    let rest = &s[i + "\"causes\":[".len()..];
-    let Some(j) = rest.find(']') else { return Vec::new() };
-    rest[..j].split("\",\"").map(|c| c.trim_matches('"').to_string()).filter(|c| !c.is_empty()).collect()
-}
-
-/// The names of pending fixes from pending.json ({"items":[{"id":..,"name":"..",..}]}).
-fn pending_names(s: &str) -> Vec<String> {
-    let mut out = Vec::new();
-    let mut rest = s;
-    while let Some(i) = rest.find("\"id\":") {
-        let tail = &rest[i + 5..];
-        let Some(name_at) = tail.find("\"name\":") else { break };
-        let nameval = &tail[name_at + 7..];
-        let name = nameval.split('"').next().unwrap_or("");
-        if !name.is_empty() { out.push(name.to_string()); }
-        rest = nameval;
-    }
-    out
-}
-
 struct Assessment {
     state: &'static str,
     summary: String,
@@ -126,23 +106,14 @@ fn status_json(dir: &Path) -> String {
 
 fn page(dir: &Path) -> String {
     let a = assess(dir);
-    let causes: Vec<String> = if a.state == "down" { Vec::new() } else { causes_from(&read(dir, "status.json")) };
-    let causes_html = causes.iter().map(|c| format!("<li>{}</li>", hesc(c))).collect::<Vec<_>>().join("");
-    let pending = if a.state == "down" { Vec::new() } else { pending_names(&read(dir, "pending.json")) };
-    let pending_html = if pending.is_empty() {
-        "<p class=\"muted\">Nothing.</p>".to_string()
-    } else {
-        pending.iter().map(|p| format!("<li>{}</li>", hesc(p))).collect::<Vec<_>>().join("")
-    };
     let state_label = match a.state { "ok" => "Fine", "warn" => "Needs attention", _ => "Not running" };
     format!(
         "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width, initial-scale=1\"><title>snifrig</title>\
-<style>body{{margin:0;background:#111317;color:#e4e7eb;font:15px/1.5 system-ui,\"Segoe UI\",sans-serif}}.wrap{{max-width:640px;margin:0 auto;padding:40px 24px}}h1{{font-size:22px;margin:0 0 4px}}.sub{{color:#8a93a0;margin:0 0 24px}}.card{{background:#1c2026;border:1px solid #2c323a;border-radius:10px;padding:16px 20px;margin:16px 0}}.state{{display:inline-block;padding:2px 10px;border-radius:10px;font-size:13px}}.ok{{background:#2a4a3a;color:#4cc38a}}.warn{{background:#4a3f22;color:#e6be50}}.down{{background:#4a2525;color:#e5534b}}ul{{margin:8px 0 0;padding-left:20px}}li{{margin:4px 0}}.muted{{color:#8a93a0}}h2{{margin:0 0 4px;font-size:16px}}</style></head>\
+<style>body{{margin:0;background:#111317;color:#e4e7eb;font:15px/1.5 system-ui,\"Segoe UI\",sans-serif}}.wrap{{max-width:640px;margin:0 auto;padding:40px 24px}}h1{{font-size:22px;margin:0 0 4px}}.sub{{color:#8a93a0;margin:0 0 24px}}.card{{background:#1c2026;border:1px solid #2c323a;border-radius:10px;padding:16px 20px;margin:16px 0}}.state{{display:inline-block;padding:2px 10px;border-radius:10px;font-size:13px}}.ok{{background:#2a4a3a;color:#4cc38a}}.warn{{background:#4a3f22;color:#e6be50}}.down{{background:#4a2525;color:#e5534b}}.muted{{color:#8a93a0}}</style></head>\
 <body><div class=\"wrap\"><h1>snifrig</h1><p class=\"sub\">Keeps your PC fast without closing what you use.</p>\
-<div class=\"card\"><span class=\"state {}\">{}</span><p>{}</p><ul>{}</ul></div>\
-<div class=\"card\"><h2>Waiting for your OK</h2><ul>{}</ul></div>\
-<p class=\"muted\">Open the snifrig window (Start menu &rarr; snifrig) to approve or dismiss.</p></div></body></html>",
-        a.state, state_label, hesc(&a.summary), causes_html, pending_html
+<div class=\"card\"><span class=\"state {}\">{}</span><p>{}</p></div>\
+<p class=\"muted\">Open the snifrig window (Start menu &rarr; snifrig) to see what is slow and to approve or dismiss changes.</p></div></body></html>",
+        a.state, state_label, hesc(&a.summary)
     )
 }
 
@@ -150,29 +121,33 @@ fn page(dir: &Path) -> String {
 /// (another snifrig is already serving it). Runs until the monitor exits.
 pub fn start(dir: PathBuf, port: u16) -> bool {
     let Ok(listener) = TcpListener::bind(("127.0.0.1", port)) else { return false };
-    std::thread::Builder::new().name("snifrig-status".into()).spawn(move || serve(listener, &dir)).is_ok()
+    std::thread::Builder::new().name("snifrig-status".into()).spawn(move || serve(listener, &dir, port)).is_ok()
 }
 
-fn serve(listener: TcpListener, dir: &Path) {
+/// True only for a Host header naming this loopback port. Anything else (a rebound
+/// domain, a missing Host) is refused, so only local clients that ask for us by address get in.
+fn host_ok(req: &str, port: u16) -> bool {
+    let host = req.lines().skip(1).take_while(|l| !l.is_empty()).find_map(|l| {
+        let (k, v) = l.split_once(':')?;
+        k.trim().eq_ignore_ascii_case("host").then(|| v.trim().to_ascii_lowercase())
+    });
+    matches!(host, Some(h) if h == format!("127.0.0.1:{}", port) || h == format!("localhost:{}", port))
+}
+
+fn serve(listener: TcpListener, dir: &Path, port: u16) {
     for conn in listener.incoming() {
         let Ok(mut stream) = conn else { continue };
         let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
         let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
-        let _ = handle(&mut stream, dir);
+        let _ = handle(&mut stream, dir, port);
     }
 }
 
-fn handle(stream: &mut TcpStream, dir: &Path) -> std::io::Result<()> {
+fn handle(stream: &mut TcpStream, dir: &Path, port: u16) -> std::io::Result<()> {
     let mut buf = [0u8; 2048];
     let n = stream.read(&mut buf)?;
     let req = String::from_utf8_lossy(&buf[..n]);
-    let path = req.lines().next().and_then(|l| l.split_whitespace().nth(1)).unwrap_or("/");
-    let (status, ctype, body): (&str, &str, String) = match path {
-        "/ferryman/status" => ("200 OK", "application/json; charset=utf-8", status_json(dir)),
-        "/.well-known/ferryman-app.json" => ("200 OK", "application/json; charset=utf-8", MANIFEST.to_string()),
-        "/" | "/index.html" => ("200 OK", "text/html; charset=utf-8", page(dir)),
-        _ => ("404 Not Found", "text/plain; charset=utf-8", "not found\n".into()),
-    };
+    let (status, ctype, body) = respond(&req, dir, port);
     let head = format!(
         "HTTP/1.1 {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nConnection: close\r\nCache-Control: no-store\r\n\r\n",
         status, ctype, body.len()
@@ -180,6 +155,19 @@ fn handle(stream: &mut TcpStream, dir: &Path) -> std::io::Result<()> {
     stream.write_all(head.as_bytes())?;
     stream.write_all(body.as_bytes())?;
     stream.flush()
+}
+
+fn respond(req: &str, dir: &Path, port: u16) -> (&'static str, &'static str, String) {
+    if !host_ok(req, port) {
+        return ("403 Forbidden", "text/plain; charset=utf-8", "forbidden\n".into());
+    }
+    let path = req.lines().next().and_then(|l| l.split_whitespace().nth(1)).unwrap_or("/");
+    match path {
+        "/ferryman/status" => ("200 OK", "application/json; charset=utf-8", status_json(dir)),
+        "/.well-known/ferryman-app.json" => ("200 OK", "application/json; charset=utf-8", MANIFEST.to_string()),
+        "/" | "/index.html" => ("200 OK", "text/html; charset=utf-8", page(dir)),
+        _ => ("404 Not Found", "text/plain; charset=utf-8", "not found\n".into()),
+    }
 }
 
 #[cfg(test)]
@@ -224,5 +212,62 @@ mod tests {
         assert!(MANIFEST.contains("\"id\": \"snifrig-status\""));
 
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn assesses_slow_and_stale() {
+        let tmp = std::env::temp_dir().join(format!("snifrig-status-test2-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        // Slow, with a process name in the headline: the summary must not carry it.
+        write(&tmp, "status.json", &format!("{{\"unix\":{:.0},\"level\":\"alert\",\"severity\":2,\"headline\":\"secretapp.exe hogs CPU\",\"causes\":[\"secretapp.exe\"]}}", now()));
+        let a = assess(&tmp);
+        assert_eq!((a.state, a.summary.as_str()), ("warn", "PC is running slowly."));
+        write(&tmp, "pending.json", "{\"items\":[{\"id\":\"1\",\"name\":\"a.exe\"},{\"id\":\"2\",\"name\":\"b.exe\"}]}");
+        assert_eq!(assess(&tmp).summary, "PC is running slowly; 2 changes waiting for your OK.");
+        // No names on any route.
+        for path in ["/", "/ferryman/status"] {
+            let (_, _, body) = respond(&format!("GET {} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\n\r\n", path, PORT), &tmp, PORT);
+            for name in ["secretapp", "a.exe", "b.exe"] { assert!(!body.contains(name), "{} leaks {}", path, name); }
+        }
+        // A stale status (older than 3 minutes) is down, but still counts what waits.
+        write(&tmp, "status.json", &format!("{{\"unix\":{:.0},\"level\":\"ok\",\"severity\":0}}", now() - 600.0));
+        let a = assess(&tmp);
+        assert_eq!((a.state, a.needs_you), ("down", 2));
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn parsers() {
+        let s = "{\"unix\":1700000000,\"level\":\"alert\",\"severity\":12,\"neg\":-3,\"empty\":\"\"}";
+        assert_eq!(json_num(s, "unix"), 1700000000);
+        assert_eq!(json_num(s, "severity"), 12);
+        assert_eq!(json_num(s, "neg"), 0);
+        assert_eq!(json_num(s, "missing"), 0);
+        assert_eq!(json_num("", "unix"), 0);
+        assert_eq!(json_str(s, "level"), "alert");
+        assert_eq!(json_str(s, "empty"), "");
+        assert_eq!(json_str(s, "missing"), "");
+        assert_eq!(json_str("{\"level\":\"unterminated", "level"), "unterminated");
+        assert_eq!(pending_count("{\"items\":[]}"), 0);
+        assert_eq!(pending_count("{\"items\":[{\"id\":\"1\"},{\"id\":\"2\"}]}"), 2);
+        assert_eq!(esc("a\"b\\c\n"), "a\\\"b\\\\c\\u000a");
+        assert_eq!(hesc("<a href=\"x\">&</a>"), "&lt;a href=&quot;x&quot;&gt;&amp;&lt;/a&gt;");
+    }
+
+    #[test]
+    fn host_check() {
+        let req = |host: &str| format!("GET /ferryman/status HTTP/1.1\r\n{}User-Agent: t\r\n\r\n", host);
+        assert!(host_ok(&req("Host: 127.0.0.1:8979\r\n"), 8979));
+        assert!(host_ok(&req("host: LOCALHOST:8979\r\n"), 8979));
+        assert!(!host_ok(&req("Host: evil.example:8979\r\n"), 8979));
+        assert!(!host_ok(&req("Host: 127.0.0.1\r\n"), 8979));
+        assert!(!host_ok(&req("Host: 127.0.0.1:8980\r\n"), 8979));
+        assert!(!host_ok(&req(""), 8979));
+        assert!(host_ok(&req("Host: localhost:9000\r\n"), 9000));
+        let dir = std::env::temp_dir();
+        assert_eq!(respond(&req("Host: rebind.example:8979\r\n"), &dir, 8979).0, "403 Forbidden");
+        assert_eq!(respond(&req("Host: 127.0.0.1:8979\r\n"), &dir, 8979).0, "200 OK");
+        assert_eq!(respond("GET /nope HTTP/1.1\r\nHost: localhost:8979\r\n\r\n", &dir, 8979).0, "404 Not Found");
     }
 }

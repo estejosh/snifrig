@@ -200,7 +200,9 @@ pub fn run() {
     let port = flag("--port").and_then(|s| s.parse().ok())
         .or_else(|| std::env::var("SNIFRIG_PORT").ok().and_then(|s| s.parse().ok()))
         .unwrap_or(crate::status_page::PORT);
-    crate::status_page::start(dir.clone(), port);
+    if !crate::status_page::start(dir.clone(), port) {
+        eprintln!("snifrig: status page not started: 127.0.0.1:{} is taken (another snifrig, or set --port / SNIFRIG_PORT). Monitoring goes on.", port);
+    }
     let mut prev = None;
     loop {
         if let Some(l) = look(&mut prev) { write_status(&dir, now(), &l); }
