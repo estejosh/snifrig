@@ -15,6 +15,7 @@ extern "system" {
     fn SetForegroundWindow(h: isize) -> i32;
     fn SetWindowPos(h: isize, after: isize, x: i32, y: i32, cx: i32, cy: i32, flags: u32) -> i32;
     fn IsWindow(h: isize) -> i32;
+    fn GetWindow(h: isize, cmd: u32) -> isize;
 }
 #[link(name = "kernel32", kind = "raw-dylib")]
 extern "system" { fn GetCurrentThreadId() -> u32; }
@@ -50,6 +51,28 @@ pub fn switch_key_down() -> bool {
 pub fn cursor_over(h: isize) -> bool {
     let (mut p, mut r) = ([0i32; 2], [0i32; 4]);
     unsafe { GetCursorPos(&mut p) != 0 && GetWindowRect(h, &mut r) != 0 && p[0] >= r[0] && p[0] < r[2] && p[1] >= r[1] && p[1] < r[3] }
+}
+
+/// The window that owns `h` (a dialog's parent window), or 0.
+pub fn owner(h: isize) -> isize { unsafe { GetWindow(h, 4) } }
+
+/// The process that owns window `h`, or 0.
+pub fn window_pid(h: isize) -> u32 {
+    if h == 0 { return 0; }
+    let mut pid = 0u32;
+    unsafe { GetWindowThreadProcessId(h, &mut pid); }
+    pid
+}
+
+/// Windows' file pickers and share sheets: they open because you asked an app for them.
+pub const PICKERS: &[&str] = &["pickerhost.exe", "filepicker.exe", "openwith.exe", "sharehost.exe"];
+
+/// Pure: did the new window come out of the app you were in? Its dialog (owned by your
+/// window), another process of the same app (Brave, Chrome and Claude use many), a child the
+/// app started, or a Windows file picker. Those are you asking for it, never a pop-up.
+pub fn from_your_app(prev_name: &str, prev_pid: u32, new_name: &str, owner_pid: u32, ancestors: &[u32]) -> bool {
+    let n = new_name.to_lowercase();
+    owner_pid == prev_pid || n == prev_name.to_lowercase() || ancestors.contains(&prev_pid) || PICKERS.contains(&n.as_str())
 }
 
 /// Windows' own screens and snifrig: never counted as stealing focus.
@@ -132,6 +155,15 @@ mod tests {
         assert_eq!(task_launch(&chain), Some("powershell.exe -File X:\\w.ps1".to_string()));
         let app = vec![("python.exe".to_string(), "python x.py".to_string()), ("code.exe".to_string(), "code".to_string())];
         assert_eq!(task_launch(&app), None);
+    }
+
+    #[test]
+    fn windows_you_asked_your_app_for_are_not_popups() {
+        assert!(from_your_app("brave.exe", 10, "brave.exe", 0, &[]), "another Brave process");
+        assert!(from_your_app("brave.exe", 10, "PickerHost.exe", 0, &[]), "file picker");
+        assert!(from_your_app("claude.exe", 10, "foo.exe", 10, &[]), "dialog owned by your window");
+        assert!(from_your_app("claude.exe", 10, "powershell.exe", 0, &[22, 10]), "started by your app");
+        assert!(!from_your_app("claude.exe", 10, "powershell.exe", 0, &[22, 4]), "a stranger is still a pop-up");
     }
 
     #[test]

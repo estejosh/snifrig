@@ -46,6 +46,7 @@ pub mod whois;
 pub mod programs;
 pub mod syswatch;
 pub mod enforce;
+pub mod memease;
 
 /// What the fixer can do, mildest first.
 #[derive(Clone, Debug, PartialEq)]

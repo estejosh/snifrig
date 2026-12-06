@@ -7,8 +7,7 @@
 <!-- ferry:directives end -->
 
 ## Where this project lives
-- Code on beastly: `X:\ferry\repos\snifrig`
-- Code on grouchly: `/mnt/nvme-storage/repos/ferry/repos/snifrig`
+- Code: ask `ferry where snifrig` (the path differs per machine; do not hard-code it)
 - Work in those copies and nowhere else. Any other checkout of this repo (for example X:\<name> directly on the drive) is retired and must not be edited.
 - Channel on beastly: `X:\ferry\comms\snifrig-ferryman`
 - Channel on grouchly: none on grouchly

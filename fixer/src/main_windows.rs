@@ -640,11 +640,15 @@ fn start_guard(dir: std::path::PathBuf) {
         let mut rules_at = 0.0f64;
         let mut rules_set = rules::load(&dir);
         let mut today: std::collections::HashMap<String, (f64, u32)> = std::collections::HashMap::new();
+        // Windows that have been in front before: one coming back is you switching, never a pop-up.
+        let mut seen: std::collections::HashSet<isize> = std::collections::HashSet::from([last.hwnd]);
         loop {
             std::thread::sleep(std::time::Duration::from_millis(120));
             let Some(now_fg) = guard::foreground() else { continue };
             if now_fg.hwnd == last.hwnd { continue; }
             let prev = std::mem::replace(&mut last, now_fg.clone());
+            if seen.len() > 5000 { seen.clear(); } // ponytail: never pruned per window; 5000 is days of windows
+            if !seen.insert(now_fg.hwnd) { continue; }
             if prev.hwnd == 0 || prev.pid == now_fg.pid { continue; }
             let idle_ms = sys::idle_secs() * 1000.0;
             if guard::user_caused(idle_ms, guard::switch_key_down(), guard::cursor_over(now_fg.hwnd)) { continue; }
@@ -652,6 +656,13 @@ fn start_guard(dir: std::path::PathBuf) {
             let procs = sys::snapshot(&mut buf);
             let Some(p) = procs.iter().find(|x| x.pid == now_fg.pid) else { continue };
             if guard::is_system(&p.name) { continue; }
+            // A dialog, picker or window your own app opened is you asking for it.
+            let prev_name = procs.iter().find(|x| x.pid == prev.pid).map(|x| x.name.clone()).unwrap_or_default();
+            let owner_pid = guard::window_pid(guard::owner(now_fg.hwnd));
+            let mut ancestors = Vec::new();
+            let mut a = p.ppid;
+            while a != 0 && ancestors.len() < 8 && !ancestors.contains(&a) { ancestors.push(a); a = procs.iter().find(|x| x.pid == a).map(|x| x.ppid).unwrap_or(0); }
+            if guard::from_your_app(&prev_name, prev.pid, &p.name, owner_pid, &ancestors) { continue; }
             let t = now_unix();
             if t - rules_at > 30.0 { rules_set = rules::load(&dir); rules_at = t; }
             // Who did it: for a console window, the newest console program; then a task, if one launched it.
@@ -683,7 +694,7 @@ fn start_guard(dir: std::path::PathBuf) {
             // Told to stay out of the way: put you back right away.
             if let guard::Culprit::App(a) = &culprit {
                 if rules::rule_no_focus(&rules_set, &a.to_lowercase()) {
-                    if guard::give_back(prev.hwnd, now_fg.hwnd) { last = prev.clone(); }
+                    if guard::give_back(prev.hwnd, now_fg.hwnd) { last = prev.clone(); seen.remove(&now_fg.hwnd); }
                     let m = format!("kept {} from taking the screen (back to {})", a, if prev.title.is_empty() { "what you were doing".to_string() } else { prev.title.clone() });
                     ledger::record(&dir, &snifrig_fix::Alert { t: String::new(), key: "guard:popup".into(), msg: m.clone() }, &Action::Report, None, "done", &m);
                     continue;
@@ -1763,6 +1774,23 @@ fn dismiss(dir: &Path, id: &str) -> Result<String, String> {
     Ok(format!("dismissed {} on {}", item.action, item.name))
 }
 
+/// One rule hit at `now` against its (hour start, hits since) entry. Some(n): log this hit,
+/// noting n folded hits from the hour before. None: fold it into the count.
+// ponytail: the count of the last hour is lost if the program never matches again; fine for a log.
+fn hourly_hit(e: &mut (f64, u32), now: f64) -> Option<u32> {
+    if now - e.0 >= 3600.0 { let more = e.1; *e = (now, 0); Some(more) } else { e.1 += 1; None }
+}
+
+#[test]
+fn rule_hits_fold_into_an_hourly_count() {
+    let mut e = (0.0, 0);
+    assert_eq!(hourly_hit(&mut e, 10_000.0), Some(0));
+    assert_eq!(hourly_hit(&mut e, 10_030.0), None);
+    assert_eq!(hourly_hit(&mut e, 10_060.0), None);
+    assert_eq!(hourly_hit(&mut e, 13_700.0), Some(2));
+    assert_eq!(hourly_hit(&mut e, 13_701.0), None);
+}
+
 /// Record what the rule enforcer did. `acting` false means dry run: logged as "would".
 fn log_enf(dir: &Path, applied: Vec<rules::Applied>, acting: bool) {
     for a in applied {
@@ -1791,6 +1819,23 @@ fn log_enf(dir: &Path, applied: Vec<rules::Applied>, acting: bool) {
                     (Ok(()), true) => ("done", format!("rule: {}", a.note)),
                     (Err(e), true) => ("failed", format!("rule: {}: {}", a.note, e)),
                 };
+                // Short-lived programs (git, schtasks) match a rule many times a minute: log the
+                // first hit each hour and fold the rest into a count. Failures are always logged.
+                if status != "failed" {
+                    static HITS: std::sync::Mutex<Option<std::collections::HashMap<String, (f64, u32)>>> = std::sync::Mutex::new(None);
+                    let mut g = HITS.lock().unwrap_or_else(|e| e.into_inner());
+                    let hits = g.get_or_insert_with(Default::default);
+                    let now = now_unix();
+                    let e = hits.entry(format!("{}|{}|{}", a.name.to_lowercase(), status, a.note)).or_insert((0.0, 0));
+                    match hourly_hit(e, now) {
+                        None => continue,
+                        Some(more) if more > 0 => {
+                            ledger::record(dir, &alert, &Action::LowerPriority, Some(&t), status, &format!("{} (and {} more times in the hour before)", note, more));
+                            continue;
+                        }
+                        Some(_) => {}
+                    }
+                }
                 ledger::record(dir, &alert, &Action::LowerPriority, Some(&t), status, &note);
             }
         }
@@ -2210,6 +2255,7 @@ fn watch(dir: &Path) {
     gov.set_rules(rule_set.clone());
     let mut enf = rules::Enforcer::new(extra);
     let mut sugg = rules::suggestions(dir);
+    let mut mem_eased: std::collections::HashSet<u32> = std::collections::HashSet::new();
     let stop = dir.join("stop-fix");
     let (mut n, mut last_key, mut last_write) = (0u64, String::new(), 0.0f64);
     let mut learner = Learner::load(dir);
@@ -2372,6 +2418,34 @@ fn watch(dir: &Path) {
         }
         let mode = ledger::read_mode(dir);
         let paused = now_unix() < ledger::paused_until(dir);
+        // Memory easing, every 10 s in auto mode: big background programs get a low memory
+        // priority while you are at the keyboard, and their normal one back when you step away.
+        if n % 10 == 0 {
+            use snifrig_fix::memease;
+            let active = mode == Mode::Auto && !paused && sys::idle_secs() < memease::ACTIVE_SECS;
+            let fg = snifrig_fix::guard::foreground().map(|f| f.pid).unwrap_or(0);
+            let mut b = Vec::new();
+            let procs = sys::snapshot(&mut b);
+            let list: Vec<(u32, &str, u64)> = procs.iter().map(|p| (p.pid, p.name.as_str(), p.private)).collect();
+            let want: std::collections::HashSet<u32> = memease::pick(&list, fg, active, |nm| rules::rule_keeps(&rule_set, &nm.to_lowercase())).into_iter().collect();
+            for pid in mem_eased.clone() {
+                if want.contains(&pid) { continue; }
+                mem_eased.remove(&pid);
+                if let Some(p) = procs.iter().find(|p| p.pid == pid) {
+                    if sys::set_memory_priority(pid, memease::NORMAL).is_ok() {
+                        note(dir, "mem:ease", "done", &format!("{} has its normal memory priority back", p.name));
+                    }
+                }
+            }
+            let new: Vec<&sys::Proc> = procs.iter().filter(|p| want.contains(&p.pid) && !mem_eased.contains(&p.pid)).collect();
+            for p in new {
+                mem_eased.insert(p.pid); // tried once per run, so a failure is logged once
+                match sys::set_memory_priority(p.pid, memease::LOW) {
+                    Ok(()) => note(dir, "mem:ease", "done", &format!("{} holds {:.1} GB in the background while you use the PC: low memory priority, so Windows keeps your apps in RAM first", p.name, p.private as f64 / 1073741824.0)),
+                    Err(e) => note(dir, "mem:ease", "failed", &format!("could not lower the memory priority of {}: {}", p.name, e)),
+                }
+            }
+        }
         // Crash guard: every 2 s, in every mode but off and paused, even during an impact test.
         // It acts in ask and auto (freezing is undone with one click); dry run only logs.
         if n % 2 == 0 && mode != Mode::Off && !paused {
