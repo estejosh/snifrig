@@ -17,7 +17,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
 static DIR: OnceLock<PathBuf> = OnceLock::new();
 const WM_TRAY: u32 = WM_APP + 1;
-static mut ICONS: [HICON; 3] = [null_mut(); 3]; // 0 ok, 1 alert, 2 monitor not running
+static mut ICONS: [HICON; 4] = [null_mut(); 4]; // 0 ok, 1 alert, 2 monitor not running, 3 FULL STOP (blue dot)
 static mut LAST_ALERT: u64 = 0;
 static mut FIRST: bool = true;
 static mut TASKBAR_MSG: u32 = 0;
@@ -157,7 +157,7 @@ fn make_icon(level: usize) -> HICON {
             (32, p)
         }
     };
-    let dot = match level { 0 => (61u8, 220u8, 132u8), 1 => (229, 72, 77), _ => (138, 143, 152) };
+    let dot = match level { 0 => (61u8, 220u8, 132u8), 1 => (229, 72, 77), 3 => (70, 140, 255), _ => (138, 143, 152) };
     let s = size as f32;
     let (cx, cy, r) = (s * 0.77, s * 0.77, s * 0.2);
     for y in 0..size {
@@ -194,13 +194,15 @@ unsafe fn refresh(hwnd: HWND, add: bool) {
     let mut n = nid(hwnd);
     n.uFlags = NIF_ICON | NIF_TIP | NIF_MESSAGE;
     n.uCallbackMessage = WM_TRAY;
-    n.hIcon = ICONS[st.level];
+    let full = stop_active();
+    n.hIcon = ICONS[if full { 3 } else { st.level }];
     let tip = match st.level {
         0 => format!("Snifrig: OK, {:.1} GB RAM free", st.avail_mb as f64 / 1024.0),
         1 => format!("Snifrig: {} alert(s). {}", st.alerts, st.last_alert),
         _ => "Snifrig: monitor not running".to_string(),
     };
     let tip = if !st.headline.is_empty() && st.level != 2 { format!("Snifrig: {}", st.headline) } else { tip };
+    let tip = if full { "Snifrig: FULL STOP is on. Ferryman's heavy work is paused. Ctrl+Alt+Pause or the menu releases it.".to_string() } else { tip };
     let g = if fixer_exe().is_some() && dir().join("snifrig-fix.key").exists() { flyout::gov_read(dir()) } else { None };
     let gn = g.as_ref().map_or(0, |g| g.held.len());
     let game = g.and_then(|g| g.game);
@@ -384,11 +386,42 @@ unsafe fn watchdog() {
     }
 }
 
+/// FULL STOP is in force right now (its file is set and its time is not up).
+fn stop_active() -> bool {
+    let t = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0.0, |d| d.as_secs_f64());
+    snifrig::fullstop::read(dir()).map_or(false, |s| s.active(t))
+}
+
+/// Turn FULL STOP on (`hours` 0 = until released), or release it when `hours` is None. The 1 s sweep
+/// keeps the granted trees suspended and catches new children; it runs only while the stop is on.
+unsafe fn full_stop(hwnd: HWND, hours: Option<f64>, free_gpu: bool) {
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0.0, |d| d.as_secs_f64());
+    match hours {
+        Some(h) => {
+            let until = if h > 0.0 { now + h * 3600.0 } else { 0.0 };
+            snifrig::fullstop::on(dir(), until, free_gpu);
+            SetTimer(hwnd, 2, 1000, None);
+        }
+        None => {
+            snifrig::fullstop::release(dir());
+            KillTimer(hwnd, 2);
+        }
+    }
+    refresh(hwnd, false);
+}
+
 unsafe fn menu(hwnd: HWND) {
     let st = read_status();
     let m = CreatePopupMenu();
     let head = if st.headline.is_empty() { format!("Snifrig: {}", ["OK", "ALERT", "monitor not running"][st.level]) } else { esc(&st.headline) };
     AppendMenuW(m, MF_STRING | MF_GRAYED, 0, wide(&head).as_ptr());
+    AppendMenuW(m, MF_SEPARATOR, 0, null());
+    // The top item: FULL STOP, one click. Stops every granted heavy job at once; a second click lets them go on.
+    let on = stop_active();
+    AppendMenuW(m, MF_STRING | if on { MF_CHECKED } else { 0 }, 300, wide(if on { "FULL STOP is on: release it" } else { "FULL STOP now (Ctrl+Alt+Pause)" }).as_ptr());
+    AppendMenuW(m, MF_STRING, 301, wide("FULL STOP for 1 hour").as_ptr());
+    AppendMenuW(m, MF_STRING, 302, wide("FULL STOP for 2 hours").as_ptr());
+    AppendMenuW(m, MF_STRING, 303, wide("FULL STOP and free the GPU").as_ptr());
     AppendMenuW(m, MF_SEPARATOR, 0, null());
     AppendMenuW(m, MF_STRING, 9, wide("Open snifrig").as_ptr());
     SetMenuDefaultItem(m, 9, 0);
@@ -500,7 +533,15 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             if ev == WM_RBUTTONUP || ev == WM_CONTEXTMENU { menu(hwnd); } else if ev == WM_LBUTTONDBLCLK { if !open_app() { flyout::show(dir()); } } else if ev == WM_LBUTTONUP { flyout::show(dir()); }
             0
         }
-        WM_HOTKEY => { run_fix(&["quick"]); 0 }
+        WM_HOTKEY => {
+            if wp == 2 { if stop_active() { full_stop(hwnd, None, false) } else { full_stop(hwnd, Some(0.0), false) } } else { run_fix(&["quick"]); }
+            0
+        }
+        WM_TIMER if wp == 2 => {
+            // While FULL STOP is on: keep the granted trees suspended (new children too). Ends with the stop.
+            if snifrig::fullstop::sweep(dir()).is_none() { KillTimer(hwnd, 2); refresh(hwnd, false); }
+            0
+        }
         WM_TIMER => {
             let flag = dir().join("stop-tray");
             if flag.exists() { let _ = std::fs::remove_file(&flag); let _ = std::fs::write(dir().join("tray-off"), "1"); DestroyWindow(hwnd); } else { note_tick(); watchdog(); fixer_watchdog(); refresh(hwnd, false); }
@@ -528,6 +569,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                     if let Some(a) = cmds.get((c - 200) as usize) { let v: Vec<&str> = a.iter().map(|s| s.as_str()).collect(); run_fix(&v); }
                 }
                 c @ 110..=113 => run_fix(&["mode", MODES[(c - 110) as usize]]),
+                300 => { if stop_active() { full_stop(hwnd, None, false) } else { full_stop(hwnd, Some(0.0), false) } }
+                301 => full_stop(hwnd, Some(1.0), false),
+                302 => full_stop(hwnd, Some(2.0), false),
+                303 => full_stop(hwnd, Some(0.0), true),
                 4 => { let _ = std::fs::write(dir().join("tray-off"), "1"); DestroyWindow(hwnd); }
                 5 => { let _ = std::fs::write(dir().join("stop"), "1"); let _ = std::fs::write(dir().join("tray-off"), "1"); DestroyWindow(hwnd); }
                 _ => {}
@@ -569,12 +614,16 @@ pub fn main() {
         RegisterClassW(&wc);
         let title = wide("Snifrig");
         let hwnd = CreateWindowExW(0, cls.as_ptr(), title.as_ptr(), 0, 0, 0, 0, 0, null_mut(), null_mut(), hi, null());
-        for i in 0..3 { ICONS[i] = make_icon(i); }
+        for i in 0..4 { ICONS[i] = make_icon(i); }
         TASKBAR_MSG = RegisterWindowMessageW(wide("TaskbarCreated").as_ptr());
         refresh(hwnd, true);
         SetTimer(hwnd, 1, 15000, None);
         // Ctrl+Alt+Shift+S: quick fix, for when the mouse barely moves but the keyboard still works.
         windows_sys::Win32::UI::Input::KeyboardAndMouse::RegisterHotKey(hwnd, 1, 0x0002 | 0x0001 | 0x0004 | 0x4000, 'S' as u32);
+        // Ctrl+Alt+Pause: FULL STOP, for meetings and such. Works from any app, takes no focus.
+        windows_sys::Win32::UI::Input::KeyboardAndMouse::RegisterHotKey(hwnd, 2, 0x0002 | 0x0001 | 0x4000, 0x13 /* VK_PAUSE */);
+        // A FULL STOP still on from before (or a restart of the tray) keeps being enforced.
+        if stop_active() { SetTimer(hwnd, 2, 1000, None); }
         let fly = a.iter().any(|x| x == "--flyout");
         if fly { flyout::show(dir()); }
         else if std::env::var("SNIFRIG_NO_NOTICE_TEST").as_deref() != Ok("1") { snifrig::notice::show(); } // UFL 2D Notice, once per tray run

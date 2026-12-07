@@ -10,17 +10,26 @@
 //!   page reads/s), slowdowns [{cause, since}], forecast [{start, expected_secs, confidence}] for the
 //!   next 24 h, feel {input_lag_ms (scheduler delay of this thread), app_response_ms (how long the
 //!   app in front takes to answer a do-nothing window message)}.
-//! presence.jsonl: one line a minute, {"t":epoch,"p":1|0}, size-capped. Forecast = weekly 7x24
+//!   protect (a call or meeting: no heavy work), activity {kind, app, since, cost {cpu_pct, ram_mb, gpu_pct,
+//!   samples}}, full_stop (null or {since, until, free_gpu}), safe_reserve {cores, ram_mb, tested},
+//!   recent_impact [{job, activity, bad, since}] (feel-meter moments while a heavy job ran, last 24 h).
+//! presence.jsonl: one line a minute, {"t":epoch,"p":1|0,"k":activity,"cpu","ram","gpu","h":heavy job running}, size-capped. Forecast = weekly 7x24
 //! profile of the last 4 weeks; until 7 days of history, a fixed 23:00-07:00 America/Guatemala window.
 
-use crate::probe;
+use crate::{fullstop, probe};
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 pub const FAST_SECS: f64 = 2.0;
 pub const SLOW_SECS: f64 = 60.0;
 const LOG: &str = "presence.jsonl";
-const LOG_CAP: u64 = 1_000_000; // x2 with the .old copy: about 8 weeks of minutes
+const LOG_CAP: u64 = 3_000_000; // x2 with the .old copy: about 4 weeks of minutes with activity and cost per line
+const IMPACT_LOG: &str = "job-impact.jsonl";
+/// A feel-meter moment is slow when the scheduler is late by this much (ms) ...
+pub const IMPACT_LAG_MS: f64 = 50.0;
+/// ... or when the app in front takes this long to answer a do-nothing message (ms).
+pub const IMPACT_RESP_MS: f64 = 300.0;
 const WEEKS: f64 = 4.0;
 const MIN_HISTORY_SECS: f64 = 7.0 * 86400.0;
 const GT_OFFSET: i64 = -6 * 3600; // America/Guatemala: UTC-6, no daylight saving
@@ -150,7 +159,7 @@ pub fn slowdowns(text: &str, now: f64) -> (Vec<(String, f64)>, f64) {
     (by.into_iter().map(|x| (x.0, x.2)).collect(), rate)
 }
 
-fn field(l: &str, k: &str) -> Option<f64> {
+pub fn field(l: &str, k: &str) -> Option<f64> {
     let pat = format!("\"{}\":", k);
     let r = &l[l.find(&pat)? + pat.len()..];
     r.split(|c: char| !(c.is_ascii_digit() || matches!(c, '.' | '-'))).next()?.parse().ok()
@@ -162,12 +171,131 @@ pub fn vram_free(text: &str, now: f64) -> Option<f64> {
     (now - u < 900.0 && t > 0.0).then(|| (t - used).max(0.0))
 }
 
+/// VRAM in use, % of the card, from gpu.json; None when stale.
+pub fn vram_used_pct(text: &str, now: f64) -> Option<f64> {
+    let (u, t, used) = (field(text, "unix")?, field(text, "total_mb")?, field(text, "used_mb")?);
+    (now - u < 900.0 && t > 0.0).then(|| (used / t * 100.0).clamp(0.0, 100.0))
+}
+
+// ---------- activity ----------
+
+/// Apps that make a call or a meeting when the mic or the camera is open.
+pub const MEETING_APPS: &[&str] = &["zoom.exe", "teams.exe", "ms-teams.exe", "discord.exe", "slack.exe", "skype.exe", "webexmta.exe", "webex.exe", "whereby.exe"];
+const VIDEO_APPS: &[&str] = &["vlc.exe", "mpc-hc64.exe", "mpc-hc.exe", "mpc-be64.exe", "mpv.exe", "wmplayer.exe", "potplayer64.exe", "plex.exe"];
+const CREATIVE_APPS: &[&str] = &["photoshop.exe", "blender.exe", "resolve.exe", "adobe premiere pro.exe", "afterfx.exe", "illustrator.exe", "krita.exe", "gimp-2.10.exe", "clipstudiopaint.exe"];
+const BUILD_APPS: &[&str] = &["code.exe", "devenv.exe", "rustrover64.exe", "idea64.exe", "windowsterminal.exe", "pwsh.exe", "powershell.exe", "cmd.exe", "bash.exe"];
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Activity { pub kind: &'static str, pub app: String }
+
+/// What Josh is doing, from facts the caller gathered. A mic or camera open is a call, or a meeting
+/// when a meeting app runs. Full screen is a game, or a video when the app in front is a player.
+/// Then idle; then creative or build by the app in front; else browsing. Pure.
+pub fn classify(av_open: bool, meeting: Option<&str>, fullscreen: bool, idle: f64, fg_exe: &str) -> Activity {
+    if av_open {
+        return match meeting {
+            Some(m) => Activity { kind: "meeting", app: m.to_string() },
+            None => Activity { kind: "call", app: fg_exe.to_string() },
+        };
+    }
+    let kind = if fullscreen { if VIDEO_APPS.contains(&fg_exe) { "video" } else { "game" } }
+        else if idle >= probe::AWAY_SECS { "idle" }
+        else if CREATIVE_APPS.contains(&fg_exe) { "creative" }
+        else if BUILD_APPS.contains(&fg_exe) { "build" }
+        else { "browsing" };
+    Activity { kind, app: fg_exe.to_string() }
+}
+
+/// A call or a meeting: no heavy work at all, whatever the input idle.
+pub fn protects(kind: &str) -> bool { kind == "call" || kind == "meeting" }
+
+/// The meeting app running, or a browser tab that is a meeting (Google Meet in the window title).
+fn meeting_app(procs: &[(u32, u32, String)], title: &str) -> Option<String> {
+    if let Some(p) = procs.iter().find(|p| MEETING_APPS.contains(&p.2.as_str())) { return Some(p.2.clone()); }
+    (title.contains("Google Meet") || title.contains("Meet -")).then(|| "meet (browser)".to_string())
+}
+
+/// The activity now. `av_open`: the mic or the camera is in use.
+pub fn activity(av_open: bool, idle: f64, fullscreen: bool) -> Activity {
+    let (fg, title) = fullstop::foreground();
+    let meeting = if av_open { meeting_app(&fullstop::processes(), &title) } else { None };
+    classify(av_open, meeting.as_deref(), fullscreen, idle, &fg)
+}
+
+/// The activity now, gathered the way the monitor gathers it (for `can-i-start`).
+pub fn gather(idle: f64, fullscreen: bool) -> Activity {
+    activity(probe::mic_in_use() || probe::camera_in_use(), idle, fullscreen)
+}
+
+/// Per activity: average (CPU %, RAM used MB, VRAM used %, minutes) over the last 4 weeks. Only minutes
+/// when Ferryman ran no heavy job, so its own load is not charged to what Josh was doing.
+pub fn costs(log: &str, now: f64) -> BTreeMap<String, (f64, f64, f64, u64)> {
+    let mut m: BTreeMap<String, (f64, f64, f64, u64)> = BTreeMap::new();
+    for l in log.lines() {
+        let (Some(k), Some(t)) = (crate::json_str(l, "k"), field(l, "t")) else { continue };
+        if now - t > WEEKS * 7.0 * 86400.0 || field(l, "h") != Some(0.0) { continue; }
+        let e = m.entry(k).or_insert((0.0, 0.0, 0.0, 0));
+        e.0 += field(l, "cpu").unwrap_or(0.0);
+        e.1 += field(l, "ram").unwrap_or(0.0);
+        e.2 += field(l, "gpu").unwrap_or(0.0);
+        e.3 += 1;
+    }
+    for e in m.values_mut() { let n = e.3 as f64; e.0 /= n; e.1 /= n; e.2 /= n; }
+    m
+}
+
+/// Feel-meter moments while a heavy job ran, last 24 h: (job, activity, count, first time), most first,
+/// at most 5. Ferryman reads this so it stops repeating a job that hurt Josh.
+pub fn impact_top(log: &str, now: f64) -> Vec<(String, String, u32, f64)> {
+    let mut m: BTreeMap<(String, String), (u32, f64)> = BTreeMap::new();
+    for l in log.lines() {
+        let (Some(job), Some(act), Some(t)) = (crate::json_str(l, "job"), crate::json_str(l, "activity"), field(l, "t")) else { continue };
+        if now - t > 86400.0 { continue; }
+        let e = m.entry((job, act)).or_insert((0, t));
+        e.0 += 1;
+        if t < e.1 { e.1 = t; }
+    }
+    let mut v: Vec<(String, String, u32, f64)> = m.into_iter().map(|((j, a), (n, s))| (j, a, n, s)).collect();
+    v.sort_by(|a, b| b.2.cmp(&a.2));
+    v.truncate(5);
+    v
+}
+
+/// The away reserve: (cores, RAM MB, tested). The one a passed reserve test set (`reserve.json`), else
+/// the full reserve: a quarter of the cores and 16 GB.
+pub fn safe_reserve(dir: &Path, cores: usize) -> (u32, f64, bool) {
+    if let Ok(t) = std::fs::read_to_string(dir.join("reserve.json")) {
+        if t.contains("\"pass\":true") {
+            if let (Some(c), Some(r)) = (field(&t, "cores"), field(&t, "ram_mb")) { return (c as u32, r, true); }
+        }
+    }
+    (((cores as f64) * 0.25).ceil().max(1.0) as u32, 16384.0, false)
+}
+
+/// The first heavy job's name: its grants.jsonl "name", else a live `.run` ticket's name. "" if none.
+fn heavy_job(dir: &Path) -> String {
+    let grant = std::fs::read_to_string(dir.join("grants.jsonl")).unwrap_or_default().lines().find_map(|l| crate::json_str(l, "name").filter(|n| !n.is_empty()));
+    if let Some(n) = grant { return n; }
+    std::fs::read_dir(dir.join("queue")).ok().into_iter().flatten().flatten().find_map(|e| {
+        let p = e.path();
+        if p.extension()?.to_str()? != "run" { return None; }
+        std::fs::read_to_string(p).ok()?.split('\t').nth(1).map(|s| s.trim().to_string()).filter(|s| !s.is_empty())
+    }).unwrap_or_default()
+}
+
+/// Presence log, both halves (the rotated copy first).
+fn presence_log(dir: &Path) -> String {
+    format!("{}{}", std::fs::read_to_string(dir.join(LOG).with_extension("old")).unwrap_or_default(), std::fs::read_to_string(dir.join(LOG)).unwrap_or_default())
+}
+
 // ---------- the file ----------
 
 pub struct Snap {
     pub t: f64, pub present: bool, pub reason: &'static str, pub idle: f64, pub cpu: f64, pub ram_free: f64, pub commit: f64,
     pub vram_free: Option<f64>, pub paging: bool, pub paging_rate: f64, pub slow: Vec<(String, f64)>, pub forecast: Vec<Window>,
     pub input_lag: f64, pub app_resp: f64,
+    pub activity: Activity, pub activity_since: f64, pub cost: (f64, f64, f64, u64), pub full_stop: Option<fullstop::Stop>,
+    pub safe: (u32, f64, bool), pub impact: Vec<(String, String, u32, f64)>,
 }
 
 fn esc(s: &str) -> String { s.replace('\\', "\\\\").replace('"', "\\\"") }
@@ -175,12 +303,21 @@ fn esc(s: &str) -> String { s.replace('\\', "\\\\").replace('"', "\\\"") }
 pub fn render(s: &Snap) -> String {
     let slow = s.slow.iter().map(|(c, t)| format!("{{\"cause\":\"{}\",\"since\":{:.0}}}", esc(c), t)).collect::<Vec<_>>().join(",");
     let fc = s.forecast.iter().map(|w| format!("{{\"start\":{:.0},\"expected_secs\":{:.0},\"confidence\":{:.2}}}", w.start, w.expected_secs, w.confidence)).collect::<Vec<_>>().join(",");
-    format!("{{\"updated_at\":{:.0},\"present\":{},\"present_reason\":\"{}\",\"idle_secs\":{:.1},\"cpu_pct\":{:.1},\"ram_free_mb\":{:.0},\"commit_pct\":{:.1},\"vram_free_mb\":{},\"paging\":{},\"paging_rate\":{:.0},\"slowdowns\":[{}],\"forecast\":[{}],\"feel\":{{\"input_lag_ms\":{:.0},\"app_response_ms\":{:.0}}}}}",
+    let act = format!("{{\"kind\":\"{}\",\"app\":\"{}\",\"since\":{:.0},\"cost\":{{\"cpu_pct\":{:.1},\"ram_mb\":{:.0},\"gpu_pct\":{:.1},\"samples\":{}}}}}",
+        s.activity.kind, esc(&s.activity.app), s.activity_since, s.cost.0, s.cost.1, s.cost.2, s.cost.3);
+    let full = s.full_stop.as_ref().filter(|x| x.active(s.t)).map_or("null".to_string(), |x| format!("{{\"since\":{:.0},\"until\":{:.0},\"free_gpu\":{}}}", x.since, x.until, x.free_gpu));
+    let imp = s.impact.iter().map(|(j, a, n, t)| format!("{{\"job\":\"{}\",\"activity\":\"{}\",\"bad\":{},\"since\":{:.0}}}", esc(j), esc(a), n, t)).collect::<Vec<_>>().join(",");
+    let safe = format!("{{\"cores\":{},\"ram_mb\":{:.0},\"tested\":{}}}", s.safe.0, s.safe.1, s.safe.2);
+    format!("{{\"updated_at\":{:.0},\"present\":{},\"present_reason\":\"{}\",\"idle_secs\":{:.1},\"cpu_pct\":{:.1},\"ram_free_mb\":{:.0},\"commit_pct\":{:.1},\"vram_free_mb\":{},\"paging\":{},\"paging_rate\":{:.0},\"slowdowns\":[{}],\"forecast\":[{}],\"feel\":{{\"input_lag_ms\":{:.0},\"app_response_ms\":{:.0}}},\"protect\":{},\"activity\":{},\"full_stop\":{},\"safe_reserve\":{},\"recent_impact\":[{}]}}",
         s.t, s.present, s.reason, s.idle, s.cpu, s.ram_free, s.commit,
-        s.vram_free.map_or("null".to_string(), |v| format!("{:.0}", v)), s.paging, s.paging_rate, slow, fc, s.input_lag, s.app_resp)
+        s.vram_free.map_or("null".to_string(), |v| format!("{:.0}", v)), s.paging, s.paging_rate, slow, fc, s.input_lag, s.app_resp,
+        protects(s.activity.kind), act, full, safe, imp)
 }
 
 // ---------- the machine ----------
+
+/// (free RAM MB, total RAM MB) now.
+pub fn ram_mb() -> (f64, f64) { let (_, free, total) = sys::memory(); (free, total) }
 
 #[cfg(windows)]
 mod sys {
@@ -202,12 +339,13 @@ mod sys {
             r.clamp(0.0, 100.0)
         }
     }
-    /// (commit %, free RAM MB).
-    pub fn memory() -> (f64, f64) {
+    /// (commit %, free RAM MB, total RAM MB).
+    pub fn memory() -> (f64, f64, f64) {
         let mut pi: PERFORMANCE_INFORMATION = unsafe { std::mem::zeroed() };
         pi.cb = std::mem::size_of::<PERFORMANCE_INFORMATION>() as u32;
-        if unsafe { GetPerformanceInfo(&mut pi, pi.cb) } == 0 || pi.CommitLimit == 0 { return (0.0, 0.0) }
-        (pi.CommitTotal as f64 / pi.CommitLimit as f64 * 100.0, pi.PhysicalAvailable as f64 * pi.PageSize as f64 / 1048576.0)
+        if unsafe { GetPerformanceInfo(&mut pi, pi.cb) } == 0 || pi.CommitLimit == 0 { return (0.0, 0.0, 0.0) }
+        let mb = pi.PageSize as f64 / 1048576.0;
+        (pi.CommitTotal as f64 / pi.CommitLimit as f64 * 100.0, pi.PhysicalAvailable as f64 * mb, pi.PhysicalTotal as f64 * mb)
     }
     pub fn host() -> String { std::env::var("COMPUTERNAME").unwrap_or_default().to_lowercase() }
     /// `ferry root show`, first line; no window.
@@ -234,11 +372,11 @@ mod sys {
             r.clamp(0.0, 100.0)
         }
     }
-    pub fn memory() -> (f64, f64) {
+    pub fn memory() -> (f64, f64, f64) {
         let mi = std::fs::read_to_string("/proc/meminfo").unwrap_or_default();
         let kb = |k: &str| mi.lines().find(|l| l.starts_with(k)).and_then(|l| l.split_whitespace().nth(1)).and_then(|v| v.parse::<f64>().ok()).unwrap_or(0.0);
         let lim = kb("CommitLimit:");
-        (if lim > 0.0 { kb("Committed_AS:") / lim * 100.0 } else { 0.0 }, kb("MemAvailable:") / 1024.0)
+        (if lim > 0.0 { kb("Committed_AS:") / lim * 100.0 } else { 0.0 }, kb("MemAvailable:") / 1024.0, kb("MemTotal:") / 1024.0)
     }
     pub fn host() -> String {
         std::env::var("HOSTNAME").ok().filter(|h| !h.is_empty()).or_else(|| std::fs::read_to_string("/etc/hostname").ok()).unwrap_or_default().trim().to_lowercase()
@@ -264,20 +402,37 @@ fn run(dir: &Path) {
     let host = { let h = sys::host(); if h.is_empty() { "machine".to_string() } else { h } };
     let mut out_dir = state_dir(dir);
     let mut cpu = sys::Cpu::default();
+    let cores = std::thread::available_parallelism().map_or(1, |n| n.get());
     let (mut fc, mut fc_at, mut last_min) = (Vec::new(), 0.0f64, 0i64);
     let (mut lag, mut resolved) = (0.0f64, 0.0f64);
+    // Learned every 10 min from the logs: per-activity cost, recent feel-meter impact, the away reserve.
+    let (mut learned, mut impact, mut safe) = (BTreeMap::new(), Vec::new(), safe_reserve(dir, cores));
+    let (mut act_kind, mut act_since, mut last_impact) = ("", 0.0f64, 0.0f64);
     loop {
         let t = now();
-        let (idle, fs, call) = (probe::idle_secs(), probe::fullscreen_d3d(), probe::mic_in_use());
+        let (idle, fs) = (probe::idle_secs(), probe::fullscreen_d3d());
+        let call = probe::mic_in_use() || probe::camera_in_use();
         let (present, reason) = probe::presence(idle, fs, call);
+        let act = activity(call, idle, fs);
+        if act.kind != act_kind { act_kind = act.kind; act_since = t; }
+        let heavy_now = heavy(dir);
         if t - fc_at >= 600.0 {
-            fc = forecast(t, &format!("{}{}", std::fs::read_to_string(dir.join(LOG).with_extension("old")).unwrap_or_default(), std::fs::read_to_string(dir.join(LOG)).unwrap_or_default()));
+            let log = presence_log(dir);
+            fc = forecast(t, &log);
+            learned = costs(&log, t);
+            impact = impact_top(&std::fs::read_to_string(dir.join(IMPACT_LOG)).unwrap_or_default(), t);
+            safe = safe_reserve(dir, cores);
             fc_at = t;
         }
         let (sl, rate) = slowdowns(&std::fs::read_to_string(dir.join("slowdown.jsonl")).unwrap_or_default(), t);
-        let (commit, ram_free) = sys::memory();
-        let snap = Snap { t, present, reason, idle, cpu: cpu.pct(), ram_free, commit, vram_free: vram_free(&std::fs::read_to_string(dir.join("gpu.json")).unwrap_or_default(), t),
-            paging: sl.iter().any(|s| s.0 == "paging"), paging_rate: rate, slow: sl, forecast: fc.clone(), input_lag: lag, app_resp: probe::app_ping_ms() };
+        let (commit, ram_free, ram_total) = sys::memory();
+        let gpu = std::fs::read_to_string(dir.join("gpu.json")).unwrap_or_default();
+        let (cpu_now, gpu_pct, resp) = (cpu.pct(), vram_used_pct(&gpu, t).unwrap_or(0.0), probe::app_ping_ms());
+        let ram_used = (ram_total - ram_free).max(0.0);
+        let cost = learned.get(act.kind).copied().unwrap_or((0.0, 0.0, 0.0, 0));
+        let snap = Snap { t, present, reason, idle, cpu: cpu_now, ram_free, commit, vram_free: vram_free(&gpu, t),
+            paging: sl.iter().any(|s| s.0 == "paging"), paging_rate: rate, slow: sl, forecast: fc.clone(), input_lag: lag, app_resp: resp,
+            activity: act.clone(), activity_since: act_since, cost, full_stop: fullstop::read(dir), safe, impact: impact.clone() };
         let text = render(&snap);
         // A fleet feature: written only when this PC has a Ferryman folder. Without one nothing is
         // written, so the fixer's peak mode (which reads machine.json) stays off for everyone else.
@@ -290,7 +445,19 @@ fn run(dir: &Path) {
         // After the first write: `ferry root show` can take seconds. Looked up again every 10 min until found.
         if out_dir == dir && t - resolved >= 600.0 { out_dir = state_dir(dir); resolved = t; }
         let m = (t / 60.0) as i64;
-        if m != last_min { last_min = m; append_capped(&dir.join(LOG), &format!("{{\"t\":{:.0},\"p\":{}}}", t, present as u8)); }
+        if m != last_min {
+            last_min = m;
+            // One line a minute: presence, what Josh was doing and what it cost (h = 1 while Ferryman ran heavy work).
+            append_capped(&dir.join(LOG), &format!("{{\"t\":{:.0},\"p\":{},\"k\":\"{}\",\"cpu\":{:.1},\"ram\":{:.0},\"gpu\":{:.1},\"h\":{}}}",
+                t, present as u8, act.kind, cpu_now, ram_used, gpu_pct, heavy_now as u8));
+        }
+        // The feel meter: a slow moment while a heavy job runs, with the job and what Josh was doing. At most one a minute.
+        if heavy_now && (lag > IMPACT_LAG_MS || resp > IMPACT_RESP_MS) && t - last_impact >= 60.0 {
+            last_impact = t;
+            let job = heavy_job(dir);
+            append_capped(&dir.join(IMPACT_LOG), &format!("{{\"t\":{:.0},\"job\":\"{}\",\"activity\":\"{}\",\"lag\":{:.0},\"resp\":{:.0}}}",
+                t, esc(if job.is_empty() { "job" } else { &job }), act.kind, lag, resp));
+        }
         // Sleep in 1 s steps so a heavy job starting shortens the wait; the overshoot is the input lag reading.
         let t0 = Instant::now();
         let mut over = 0.0f64;
@@ -399,13 +566,83 @@ mod tests {
         assert_eq!(vram_free("{\"unix\":1,\"used_mb\":1,\"total_mb\":2}", now), None);
     }
 
+    fn snap(t: f64) -> Snap {
+        Snap { t, present: false, reason: "away", idle: 700.0, cpu: 3.0, ram_free: 1000.0, commit: 40.0, vram_free: None, paging: false, paging_rate: 0.0,
+            slow: vec![("paging".into(), 1.0)], forecast: vec![Window { start: 9.0, expected_secs: 3600.0, confidence: 0.8 }], input_lag: 2.0, app_resp: 3.0,
+            activity: Activity { kind: "call", app: "teams.exe".into() }, activity_since: 1.0, cost: (12.5, 4096.0, 30.0, 7), full_stop: None,
+            safe: (1, 4096.0, true), impact: vec![("cargo".into(), "call".into(), 3, 2.0)] }
+    }
+
     #[test]
     fn render_has_the_agreed_fields() {
-        let s = Snap { t: 5.0, present: false, reason: "away", idle: 700.0, cpu: 3.0, ram_free: 1000.0, commit: 40.0, vram_free: None, paging: false, paging_rate: 0.0,
-            slow: vec![("paging".into(), 1.0)], forecast: vec![Window { start: 9.0, expected_secs: 3600.0, confidence: 0.8 }], input_lag: 2.0, app_resp: 3.0 };
-        let j = render(&s);
-        for k in ["updated_at", "present", "present_reason", "idle_secs", "cpu_pct", "ram_free_mb", "commit_pct", "vram_free_mb\":null", "paging", "slowdowns", "forecast", "input_lag_ms", "app_response_ms", "expected_secs", "confidence", "cause", "since"] {
-            assert!(j.contains(&format!("\"{}", k.trim_start_matches('"'))), "missing {} in {}", k, j);
+        let j = render(&snap(5.0));
+        for k in ["updated_at", "present", "present_reason", "idle_secs", "cpu_pct", "ram_free_mb", "commit_pct", "vram_free_mb\":null", "paging", "slowdowns", "forecast", "input_lag_ms", "app_response_ms", "expected_secs", "confidence", "cause", "since",
+            "protect\":true", "activity", "kind", "app", "cost", "cpu_pct", "ram_mb", "gpu_pct", "samples", "full_stop\":null", "safe_reserve", "tested\":true", "recent_impact", "bad"] {
+            assert!(j.contains(&format!("\"{}", k.trim_start_matches('"'))) || j.contains(k), "missing {} in {}", k, j);
         }
+        assert!(j.contains("\"full_stop\":null") && j.contains("\"bad\":3"), "{}", j);
+    }
+
+    #[test]
+    fn the_detectors_classify_what_josh_is_doing() {
+        assert_eq!(classify(true, Some("zoom.exe"), false, 0.0, "zoom.exe").kind, "meeting", "a meeting app with the mic or camera open");
+        assert_eq!(classify(true, None, true, 0.0, "game.exe").kind, "call", "a call beats full screen");
+        assert_eq!(classify(false, None, true, 0.0, "game.exe").kind, "game");
+        assert_eq!(classify(false, None, true, 0.0, "vlc.exe").kind, "video", "full screen in a player is a video");
+        assert_eq!(classify(false, None, false, 900.0, "code.exe").kind, "idle", "no input for 10 min, whatever is in front");
+        assert_eq!(classify(false, None, false, 0.0, "photoshop.exe").kind, "creative");
+        assert_eq!(classify(false, None, false, 0.0, "code.exe").kind, "build");
+        assert_eq!(classify(false, None, false, 0.0, "chrome.exe").kind, "browsing");
+        assert!(protects("call") && protects("meeting") && !protects("game") && !protects("idle"));
+        // a meeting protects, a browsing minute does not
+        assert!(protects(classify(true, None, false, 0.0, "x.exe").kind));
+        let procs = [(5u32, 1u32, "explorer.exe".to_string()), (9, 1, "zoom.exe".to_string())];
+        assert_eq!(meeting_app(&procs, ""), Some("zoom.exe".to_string()));
+        assert_eq!(meeting_app(&procs[..1], "Meet - standup - Google Chrome"), Some("meet (browser)".to_string()));
+        assert_eq!(meeting_app(&procs[..1], "Notes"), None);
+    }
+
+    #[test]
+    fn cost_is_learned_from_the_minutes_ferryman_was_not_running() {
+        let now = 1_000_000.0;
+        let log = format!(
+            "{{\"t\":{:.0},\"p\":1,\"k\":\"call\",\"cpu\":10.0,\"ram\":4000,\"gpu\":20.0,\"h\":0}}
+             {{\"t\":{:.0},\"p\":1,\"k\":\"call\",\"cpu\":30.0,\"ram\":6000,\"gpu\":40.0,\"h\":0}}
+             {{\"t\":{:.0},\"p\":1,\"k\":\"call\",\"cpu\":99.0,\"ram\":9000,\"gpu\":99.0,\"h\":1}}
+             {{\"t\":{:.0},\"p\":0,\"k\":\"idle\",\"cpu\":1.0,\"ram\":2000,\"gpu\":0.0,\"h\":0}}
+",
+            now - 60.0, now - 120.0, now - 180.0, now - 240.0);
+        let c = costs(&log, now);
+        assert_eq!(c["call"], (20.0, 5000.0, 30.0, 2), "heavy minute left out");
+        assert_eq!(c["idle"], (1.0, 2000.0, 0.0, 1));
+        assert!(costs(&log, now + 5.0 * 7.0 * 86400.0).is_empty(), "older than 4 weeks: not learned");
+    }
+
+    #[test]
+    fn impact_counts_slow_moments_per_job_and_activity_for_a_day() {
+        let now = 500_000.0;
+        let mut log = String::new();
+        for i in 0..4 { log += &format!("{{\"t\":{:.0},\"job\":\"cargo\",\"activity\":\"call\",\"lag\":80,\"resp\":10}}
+", now - 100.0 * i as f64); }
+        log += &format!("{{\"t\":{:.0},\"job\":\"ffmpeg\",\"activity\":\"game\",\"lag\":0,\"resp\":900}}
+", now - 10.0);
+        log += &format!("{{\"t\":{:.0},\"job\":\"old\",\"activity\":\"game\",\"lag\":0,\"resp\":900}}
+", now - 2.0 * 86400.0);
+        let top = impact_top(&log, now);
+        assert_eq!(top.len(), 2, "the 2-day-old moment is out");
+        assert_eq!((top[0].0.as_str(), top[0].1.as_str(), top[0].2), ("cargo", "call", 4));
+        assert_eq!(top[0].3, now - 300.0, "first moment in the window");
+    }
+
+    #[test]
+    fn the_away_reserve_is_the_full_one_until_a_test_passes() {
+        let d = tmp("reserve");
+        assert_eq!(safe_reserve(&d, 16), (4, 16384.0, false), "a quarter of 16 cores, 16 GB");
+        assert_eq!(safe_reserve(&d, 2).0, 1, "at least one core");
+        std::fs::write(d.join("reserve.json"), "{\"pass\":false,\"cores\":1,\"ram_mb\":4096}").unwrap();
+        assert_eq!(safe_reserve(&d, 16), (4, 16384.0, false), "a failed test keeps the full reserve");
+        std::fs::write(d.join("reserve.json"), "{\"pass\":true,\"cores\":1,\"ram_mb\":4096}").unwrap();
+        assert_eq!(safe_reserve(&d, 16), (1, 4096.0, true));
+        let _ = std::fs::remove_dir_all(&d);
     }
 }

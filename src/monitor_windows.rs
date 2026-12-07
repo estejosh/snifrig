@@ -726,6 +726,8 @@ pub fn run() {
     let has = |n: &str| a.iter().any(|x| x == n);
     // Before --help: the command after `run --` may carry its own flags.
     if let Some(code) = crate::queue::cli(&a) { std::process::exit(code); }
+    if let Some(code) = crate::fullstop::cli(&a) { std::process::exit(code); }
+    if let Some(code) = crate::reserve::cli(&a) { std::process::exit(code); }
     if has("--help") || has("-h") || a.first().map(|s| s == "help").unwrap_or(false) { usage(); return; }
     let dir = flag("--dir").map(PathBuf::from).unwrap_or_else(default_dir);
     let _ = fs::create_dir_all(&dir);

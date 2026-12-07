@@ -28,6 +28,8 @@ pub struct Machine {
     pub commit_gb: f64,
     pub gpu: Option<(f64, f64)>,       // (total, free) GB
     pub monitor_alert: Option<String>, // the monitor's headline when it is alarmed right now
+    pub full_stop: bool,               // FULL STOP is on: Josh has paused all heavy work
+    pub protect: bool,                 // a call or a meeting is on: no heavy work, even CPU-only
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -49,6 +51,8 @@ pub fn decide(need: Need, m: &Machine, running: usize, slots: usize) -> Answer {
             _ => {}
         }
     }
+    if m.full_stop { return Answer::Wait(60, "FULL STOP is on: Josh has paused heavy work".into()); }
+    if m.protect { return Answer::Wait(60, "a call or a meeting is on: no heavy work during it".into()); }
     if running >= slots { return Answer::Wait(60, format!("{} heavy job{} running", running, if running == 1 { "" } else { "s" })); }
     if let Some(h) = &m.monitor_alert { return Answer::Wait(60, format!("the PC is struggling: {}", h)); }
     if m.ram_total_gb > 0.0 && m.ram_free_gb < RAM_RESERVE_GB + need.ram_gb {
@@ -113,7 +117,10 @@ pub fn cli(args: &[String]) -> Option<i32> {
     Some(match cmd {
         "can-i-start" => {
             let running = tickets(&q).iter().filter(|t| t.1).count();
-            match decide(need, &machine(&dir, need.gpu_gb > 0.0), running, slots(&dir)) {
+            let mut m = machine(&dir, need.gpu_gb > 0.0);
+            m.full_stop = crate::fullstop::read(&dir).map_or(false, |s| s.active(now()));
+            m.protect = crate::machinestate::protects(crate::machinestate::gather(crate::probe::idle_secs(), crate::probe::fullscreen_d3d()).kind);
+            match decide(need, &m, running, slots(&dir)) {
                 Answer::Go => { println!("go"); 0 }
                 Answer::Wait(s, why) => { println!("wait {} {}", s, why); 1 }
                 Answer::No(why) => { println!("no {}", why); 2 }
@@ -200,6 +207,8 @@ fn machine(dir: &Path, want_gpu: bool) -> Machine {
         commit_gb: if ok { gb(pi.CommitTotal) } else { 0.0 },
         gpu: if want_gpu { gpu() } else { None },
         monitor_alert: monitor_alert(dir),
+        full_stop: false,
+        protect: false,
     }
 }
 
@@ -208,7 +217,7 @@ fn machine(dir: &Path, want_gpu: bool) -> Machine {
     let mi = std::fs::read_to_string("/proc/meminfo").unwrap_or_default();
     let kb = |k: &str| mi.lines().find(|l| l.starts_with(k)).and_then(|l| l.split_whitespace().nth(1)).and_then(|v| v.parse::<f64>().ok()).unwrap_or(0.0) * 1024.0 / 1e9;
     Machine { cores: cores(), ram_total_gb: kb("MemTotal:"), ram_free_gb: kb("MemAvailable:"), commit_gb: kb("Committed_AS:"),
-        gpu: if want_gpu { gpu() } else { None }, monitor_alert: monitor_alert(dir) }
+        gpu: if want_gpu { gpu() } else { None }, monitor_alert: monitor_alert(dir), full_stop: false, protect: false }
 }
 
 #[cfg(windows)]
@@ -230,7 +239,7 @@ fn alive(pid: u32) -> bool { pid != 0 && Path::new(&format!("/proc/{}", pid)).ex
 #[cfg(test)]
 mod tests {
     use super::*;
-    fn pc() -> Machine { Machine { cores: 16.0, ram_total_gb: 64.0, ram_free_gb: 30.0, commit_gb: 50.0, gpu: Some((24.0, 20.0)), monitor_alert: None } }
+    fn pc() -> Machine { Machine { cores: 16.0, ram_total_gb: 64.0, ram_free_gb: 30.0, commit_gb: 50.0, gpu: Some((24.0, 20.0)), monitor_alert: None, full_stop: false, protect: false } }
 
     #[test]
     fn room_means_go() { assert_eq!(decide(Need { cores: 8.0, ram_gb: 8.0, gpu_gb: 0.0 }, &pc(), 0, 1), Answer::Go); }

@@ -11,6 +11,8 @@ macro_rules! eprintln { ($($t:tt)*) => {{ use std::io::Write as _; let _ = write
 macro_rules! print { ($($t:tt)*) => {{ use std::io::Write as _; let _ = write!(std::io::stdout(), $($t)*); }} }
 
 pub mod queue;
+pub mod fullstop;
+pub mod reserve;
 pub mod probe;
 pub mod machinestate;
 pub mod status_page;

@@ -67,10 +67,15 @@ mod imp {
     /// app under the privacy "ConsentStore": LastUsedTimeStart set and LastUsedTimeStop 0 = in use.
     /// An app that crashed with the mic open leaves Stop at 0 for good (Clubdeck did, in 2023), so a
     /// start older than a day does not count.
-    pub fn mic_in_use() -> bool {
-        const BASE: &str = r"Software\Microsoft\Windows\CurrentVersion\CapabilityAccessManager\ConsentStore\microphone";
+    pub fn mic_in_use() -> bool { app_in_use("microphone") }
+
+    /// A camera is open right now (the same record as the microphone, under "webcam"): a video meeting.
+    pub fn camera_in_use() -> bool { app_in_use("webcam") }
+
+    fn app_in_use(device: &str) -> bool {
+        let base = format!(r"Software\Microsoft\Windows\CurrentVersion\CapabilityAccessManager\ConsentStore\{}", device);
         let unix = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
-        scan(BASE, true, (unix.saturating_sub(86400) + 11_644_473_600) * 10_000_000)
+        scan(&base, true, (unix.saturating_sub(86400) + 11_644_473_600) * 10_000_000)
     }
 
     fn scan(path: &str, recurse: bool, newer: u64) -> bool {
@@ -145,6 +150,8 @@ mod imp {
         })
     }
     pub fn app_ping_ms() -> f64 { 0.0 }
+    /// No camera check on Linux yet: a video call still counts through its microphone.
+    pub fn camera_in_use() -> bool { false }
 }
 
 pub use imp::*;
