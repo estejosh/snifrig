@@ -92,7 +92,7 @@ fn long_build() -> Vec<(String, Vec<f64>)> {
     v
 }
 
-/// The four leaks M1 asks for and five normal-day loads. Leak rates match examples/leaker.rs defaults.
+/// The four leaks M1 asks for and seven normal-day loads. Leak rates match examples/leaker.rs defaults.
 pub fn scenarios() -> Vec<Scenario> {
     const LEAK: usize = 180; // 3 hours
     const DAY: usize = 360; // 6 hours
@@ -153,6 +153,43 @@ pub fn scenarios() -> Vec<Scenario> {
             s("pm:vmmemWSL#7000", trace(21, DAY, 20.0, |m| alive(m, 20.0, 360.0, 8_000.0 * (1.0 - (-(m - 20.0) / 6.0).exp())))),
             s("g:commit", trace(22, DAY, 50.0, |m| 18_000.0 + if m >= 20.0 { 8_000.0 * (1.0 - (-(m - 20.0) / 6.0).exp()) } else { 0.0 })),
         ]},
+        // A browser opening 100 tabs over 20 minutes (a renderer per four tabs, 25 of them), then
+        // idling for an hour. Each renderer and the main process climb and level off; three
+        // renderers are recycled at 40, 52 and 60 min, each replaced a minute later.
+        Scenario { name: "normal: browser 100 tabs", leak: None, series: {
+            let ramp = |m: f64, a: f64| ((m - a) / 5.0).clamp(0.0, 1.0);
+            let mut lives: Vec<(u64, f64, f64)> = (0..25).map(|i| (7100 + i as u64, i as f64 * 0.8, 80.0)).collect();
+            for (i, exit) in [(4usize, 40.0), (11, 52.0), (19, 60.0)] {
+                lives[i].2 = exit;
+                lives.push((7200 + i as u64, exit + 1.0, 80.0));
+            }
+            let mut v = vec![
+                s("pm:chrome.exe#7000", trace(23, DAY, 25.0, |m| alive(m, 0.0, 80.0, 400.0 + 400.0 * (m.min(20.0) / 20.0)))),
+                s("ph:chrome.exe#7000", trace(24, DAY, 20.0, |m| alive(m, 0.0, 80.0, 900.0 + 600.0 * (m.min(20.0) / 20.0)))),
+                s("g:Proc_per_min", trace(25, DAY, 2.0, |m| if m < 20.0 { 6.0 } else { 1.0 })),
+            ];
+            for (k, &(pid, a, b)) in lives.iter().enumerate() {
+                v.push(s(&format!("pm:chrome.exe#{pid}"), trace(200 + k as u64, DAY, 20.0, move |m| alive(m, a, b, 60.0 + 120.0 * ramp(m, a)))));
+                v.push(s(&format!("ph:chrome.exe#{pid}"), trace(300 + k as u64, DAY, 15.0, move |m| alive(m, a, b, 200.0 + 500.0 * ramp(m, a)))));
+            }
+            v
+        }},
+        // Windows Update for 90 minutes: TiWorker commits and holds in four steps of 800 MB,
+        // 15 minutes apart; a burst of short-lived children at minutes 30 to 35; the commit is
+        // released at minute 88 and TiWorker exits at 90.
+        Scenario { name: "normal: Windows Update", leak: None, series: {
+            let steps = |m: f64| [10.0, 25.0, 40.0, 55.0].iter().filter(|&&t| m >= t).count() as f64;
+            let mut v = vec![
+                s("g:commit", trace(30, DAY, 300.0, move |m| if m >= 88.0 { 18_000.0 } else { 18_000.0 + 800.0 * steps(m) })),
+                s("pm:TiWorker.exe#8100", trace(31, DAY, 20.0, move |m| alive(m, 0.0, 90.0, 150.0 + 200.0 * steps(m)))),
+                s("g:Proc_per_min", trace(32, DAY, 3.0, |m| if (30.0..35.0).contains(&m) { 90.0 } else { 4.0 })),
+            ];
+            for i in 0..6u64 {
+                let a = 30.0 + i as f64;
+                v.push(s(&format!("pm:UsoClient.exe#{}", 8200 + i), trace(40 + i, DAY, 10.0, move |m| alive(m, a, a + 2.0, 40.0 + 10.0 * (m - a)))));
+            }
+            v
+        }},
     ]
 }
 
