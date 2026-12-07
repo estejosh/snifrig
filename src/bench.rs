@@ -62,7 +62,37 @@ fn s(k: &str, v: Vec<f64>) -> (String, Vec<f64>) { (k.to_string(), v) }
 /// Process alive from minute a (inclusive) to b (exclusive).
 fn alive(m: f64, a: f64, b: f64, x: f64) -> f64 { if m >= a && m < b { x } else { f64::NAN } }
 
-/// The four leaks M1 asks for and four normal-day loads. Leak rates match examples/leaker.rs defaults.
+/// One cargo build of 75 minutes: 12 compile units, one every 5 minutes, each with 4 rustc children
+/// alive for 4 minutes. Commit and private memory step up per unit; link at 62-66, then exit.
+/// Handles rise with the children and fall back. Spawns come in bursts, never near 120 a minute.
+fn long_build() -> Vec<(String, Vec<f64>)> {
+    const MINS: usize = 75;
+    const UNITS: usize = 12;
+    let start = |k: usize| (2 + 5 * k) as f64;
+    let in_unit = move |m: f64| (0..UNITS).any(|k| m >= start(k) && m < start(k) + 4.0);
+    let started = move |m: f64| (0..UNITS).filter(|&k| m >= start(k)).count() as f64;
+    let link = |m: f64| (62.0..66.0).contains(&m);
+    let mut v = vec![
+        s("pm:cargo.exe#7400", trace(30, MINS, 5.0, |_| 120.0)),
+        s("ph:cargo.exe#7400", trace(31, MINS, 8.0, move |m| 380.0 + if in_unit(m) { 160.0 } else { 0.0 })),
+        s("pm:link.exe#7600", trace(32, MINS, 20.0, move |m| alive(m, 62.0, 66.0, 800.0 + 300.0 * (m - 62.0)))),
+        s("g:commit", trace(33, MINS, 200.0, move |m| {
+            16_000.0 + if m >= 66.0 { 200.0 } else if link(m) { 1_500.0 } else { 800.0 * started(m) }
+        })),
+        s("g:Proc_per_min", trace(40, MINS, 8.0, move |m| {
+            if (0..UNITS).any(|k| m == start(k)) { 90.0 } else if link(m) { 60.0 } else if in_unit(m) { 35.0 } else { 20.0 }
+        })),
+    ];
+    for k in 0..UNITS {
+        for j in 0..4 {
+            let (a, i) = (start(k), 4 * k + j);
+            v.push(s(&format!("pm:rustc.exe#{}", 7500 + i), trace(200 + i as u64, MINS, 10.0, move |m| alive(m, a, a + 4.0, 300.0 + 250.0 * (m - a)))));
+        }
+    }
+    v
+}
+
+/// The four leaks M1 asks for and five normal-day loads. Leak rates match examples/leaker.rs defaults.
 pub fn scenarios() -> Vec<Scenario> {
     const LEAK: usize = 180; // 3 hours
     const DAY: usize = 360; // 6 hours
@@ -111,6 +141,7 @@ pub fn scenarios() -> Vec<Scenario> {
             v.push(s("pm:link.exe#6100", trace(17, DAY, 20.0, |m| alive(m, 85.0, 90.0, 1_000.0 + 400.0 * (m - 85.0)))));
             v
         }},
+        Scenario { name: "normal: long cargo build", leak: None, series: long_build() },
         // Loads a level to 6 GB, then plays for hours with slow drift and level swaps.
         Scenario { name: "normal: a game", leak: None, series: vec![
             s("pm:game.exe#6500", trace(18, DAY, 60.0, |m| alive(m, 30.0, 330.0, if m < 33.0 { 2_000.0 * (m - 29.0) } else { 6_000.0 + 120.0 * h(m - 33.0) - 400.0 * (((m - 33.0) / 40.0).floor() % 2.0) }))),
