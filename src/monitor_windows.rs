@@ -243,6 +243,10 @@ struct Mon {
     prev_alloc: HashMap<String, u64>,
     tag_live: HashMap<String, i64>,
     young: Vec<(String, u32)>,
+    /// Spawn churn per owner (sp: series): the owner's pid, and the children it started per cycle.
+    churn: HashMap<String, (u32, leak::Kids)>,
+    /// (pid, created) of processes already counted as starts, so each is counted once.
+    counted: HashSet<(u32, u64)>,
     top_tags: Vec<(String, f64)>,
     own_cpu: VecDeque<f64>,
     last_own: Option<(f64, u64)>,
@@ -281,7 +285,7 @@ impl Mon {
     fn new_inner(dir: PathBuf, interval: f64, quiet: bool) -> Self {
         Mon {
             issues: load_issues(&dir), loads: loads::Loads::open(&dir), dir, interval, base_interval: interval, buf: vec![0u8; 1 << 20], cycle: 0, series: HashMap::new(), cool: HashMap::new(),
-            prev_alloc: HashMap::new(), tag_live: HashMap::new(), young: Vec::new(), top_tags: Vec::new(),
+            prev_alloc: HashMap::new(), tag_live: HashMap::new(), young: Vec::new(), churn: HashMap::new(), counted: HashSet::new(), top_tags: Vec::new(),
             own_cpu: VecDeque::new(), last_own: None, base: None, base_threads: 0, quiet,
             last_alert_t: 0.0, last_alert_msg: String::new(), alert_times: VecDeque::new(), spawner: String::new(), last_burst: -1e9, rebase: false,
             slow: slowdown::Slow::open(), recent_slow: VecDeque::new(), dupes: Vec::new(), dup_det: dupes::Dupes::new(), verdict: None, cpu_prev: HashMap::new(), cpu_t: 0.0, cpuhog: cpuhog::CpuHogs::new(), wsl: wslwatch::WslWatch::new(), busy_streak: 0, total_cpu_pct: None, t0: Instant::now(),
@@ -369,6 +373,27 @@ impl Mon {
         }
         self.young = kids.into_iter().collect();
         top_n(&mut self.young, 5, |x| x.1 as f64);
+        // Spawn churn by owner: each process started since the last cycle is charged to its owner
+        // (leak::owner_of), so one parent's churn is one series however many children it starts.
+        let table: HashMap<u32, leak::Anc> = procs.iter().map(|p| (p.pid, leak::Anc { ppid: p.ppid, name: p.name.clone(), age: ft_now.saturating_sub(p.created) as f64 / 1e7 })).collect();
+        let mut per: HashMap<String, (u32, HashMap<String, u32>)> = HashMap::new();
+        for p in procs.iter().filter(|p| p.pid > 4 && ft_now.saturating_sub(p.created) < horizon && !self.counted.contains(&(p.pid, p.created))) {
+            if let Some((opid, oname)) = leak::owner_of(p.ppid, &table) {
+                let e = per.entry(leak::spawn_key(oname, opid)).or_insert_with(|| (opid, HashMap::new()));
+                *e.1.entry(p.name.clone()).or_insert(0) += 1;
+            }
+        }
+        self.counted = procs.iter().filter(|p| ft_now.saturating_sub(p.created) < horizon).map(|p| (p.pid, p.created)).collect();
+        let keys: HashSet<String> = self.churn.keys().chain(per.keys()).cloned().collect();
+        for k in keys {
+            let (opid, m) = per.remove(&k).unwrap_or_else(|| (self.churn.get(&k).map_or(0, |x| x.0), HashMap::new()));
+            if !table.contains_key(&opid) { self.churn.remove(&k); continue; } // owner exited
+            let total: u32 = m.values().sum();
+            let e = self.churn.entry(k.clone()).or_insert_with(|| (opid, leak::Kids::default()));
+            e.1.push(m);
+            if e.1.idle() { self.churn.remove(&k); continue; } // nothing started in an hour: stop tracking
+            self.put(k, t, total as f64 * 60.0 / self.interval);
+        }
 
         let mut by_h: Vec<&Proc> = procs.iter().collect();
         top_n(&mut by_h, 25, |p| p.handles as f64);
@@ -437,8 +462,9 @@ impl Mon {
             let (learned, hit) = leak::judge(k, s, &mut self.loads, t);
             if learned { self.loads.save(&self.dir); }
             let Some((slope, up, n, cur)) = hit else { continue };
-            let mut m = if unit == "procs/min" {
-                format!("{} {} held {:.0} {} for an hour (now {:.0}, {:.0}% of {} samples at 120 or more): processes are being started and ended in a loop.", what, k, slope, unit, cur, up * 100.0, n)
+            let mut m = if k.starts_with("sp:") {
+                let kids = self.churn.get(k).map(|x| x.1.top()).unwrap_or_default();
+                leak::churn_card(leak::owner_name(k).unwrap_or(k.as_str()), slope, up, n, &kids)
             } else {
                 format!("{} {} growing {:.0} {} (now {:.0}, {} samples, {:.0}% steps up).", what, k, slope, unit, cur, n, up * 100.0)
             };
@@ -447,7 +473,7 @@ impl Mon {
                 if let Some(l) = self.tag_live.get(tg) { m.push_str(&format!(" Live allocations: {}.", l)); }
             }
             if leak::program(k).is_some() && slope >= 5_000.0 { m.push_str(" If this is an AI app loading its models, snifrig learns its size once it levels off and stops calling it a leak."); }
-            m.push_str(&format!(" Spawn rate {:.0} procs/min. Parents of newest processes: {}.", spawn, young));
+            if !k.starts_with("sp:") { m.push_str(&format!(" Spawn rate {:.0} procs/min. Parents of newest processes: {}.", spawn, young)); }
             out.push((k.clone(), m));
         }
         let due = |c: &HashMap<String, f64>, k: &str| t - c.get(k).copied().unwrap_or(0.0) >= REALERT_SECS;

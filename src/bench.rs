@@ -92,7 +92,8 @@ fn long_build() -> Vec<(String, Vec<f64>)> {
     v
 }
 
-/// The four leaks M1 asks for and seven normal-day loads. Leak rates match examples/leaker.rs defaults.
+/// The five leaks (M1's four, and M2's rotation) and the normal-day loads. Leak rates match
+/// examples/leaker.rs defaults. Spawn churn is scored per owner (sp: series), as the monitor keys it.
 pub fn scenarios() -> Vec<Scenario> {
     const LEAK: usize = 180; // 3 hours
     const DAY: usize = 360; // 6 hours
@@ -106,16 +107,22 @@ pub fn scenarios() -> Vec<Scenario> {
             s("pm:leaker.exe#4200", trace(3, LEAK, 2.0, |m| 50.0 + 400.0 * h(m))),
             s("pm:chrome.exe#1200", trace(4, LEAK, 40.0, |_| 800.0)),
         ]},
-        // Children exit cleanly, so nothing piles up: only the spawn rate shows it.
-        Scenario { name: "leak: spawn loop", leak: Some("g:Proc_per_min"), series: vec![
-            s("g:Proc_per_min", trace(5, LEAK, 20.0, |_| 300.0)),
-            s("g:procs", trace(6, LEAK, 2.0, |_| 310.0)),
+        // Children exit cleanly, so nothing piles up: only the owner's spawn rate shows it.
+        Scenario { name: "leak: spawn loop", leak: Some("sp:leaker.exe"), series: vec![
+            s("sp:leaker.exe#4000", trace(5, LEAK, 20.0, |_| 300.0)),
             s("tag:Toke", trace(7, LEAK, 0.3, |_| 60.0)),
         ]},
+        // One parent starts three different short-lived children in turn: 100 a minute each, which
+        // per child is under the 120 line. Charged to the parent it is 300, one owner, one card.
+        Scenario { name: "leak: rotation (3 children)", leak: Some("sp:leaker.exe"), series: {
+            let kid = |seed: u64| trace(seed, LEAK, 10.0, |_| 100.0);
+            let (a, b, c) = (kid(30), kid(31), kid(32));
+            vec![s("sp:leaker.exe#4400", (0..LEAK).map(|i| a[i] + b[i] + c[i]).collect())]
+        }},
         Scenario { name: "leak: kernel pool (Toke)", leak: Some("tag:Toke"), series: vec![
             s("tag:Toke", trace(8, LEAK, 0.2, |m| 60.0 + 40.0 * h(m))),
             s("g:paged", trace(9, LEAK, 3.0, |m| 900.0 + 40.0 * h(m))),
-            s("g:Proc_per_min", trace(10, LEAK, 5.0, |_| 30.0)),
+            s("sp:leaker.exe#4500", trace(10, LEAK, 5.0, |_| 30.0)),
         ]},
         // A model server loading checkpoints in chunks over 12 minutes, restarted twice.
         Scenario { name: "normal: model load", leak: None, series: {
@@ -131,7 +138,7 @@ pub fn scenarios() -> Vec<Scenario> {
             let building = |m: f64| (60.0..90.0).contains(&m) || (200.0..230.0).contains(&m);
             let mut v = vec![
                 s("g:commit", trace(14, DAY, 300.0, move |m| 18_000.0 + if building(m) { 2_000.0 + 4_000.0 * ((m % 6.0) / 6.0) } else { 0.0 })),
-                s("g:Proc_per_min", trace(15, DAY, 10.0, move |m| if building(m) { 150.0 } else { 20.0 })),
+                s("sp:cargo.exe#5300", trace(15, DAY, 10.0, move |m| if building(m) { 150.0 } else { 20.0 })),
                 s("pm:cargo.exe#5300", trace(16, DAY, 5.0, |m| alive(m, 55.0, 235.0, 150.0))),
             ];
             for (i, a) in (60..87).step_by(3).chain((200..227).step_by(3)).enumerate() {
@@ -142,6 +149,11 @@ pub fn scenarios() -> Vec<Scenario> {
             v
         }},
         Scenario { name: "normal: long cargo build", leak: None, series: long_build() },
+        // A build tool starts a compiler for every unit, 150 a minute, for a 40-minute build. Under an
+        // hour, so it must not read as a storm (it holds 120+ for 40 of the last 60 minutes).
+        Scenario { name: "normal: make compilers", leak: None, series: vec![
+            s("sp:make.exe#7200", trace(23, DAY, 10.0, |m| if (120.0..160.0).contains(&m) { 150.0 } else { 20.0 })),
+        ]},
         // Loads a level to 6 GB, then plays for hours with slow drift and level swaps.
         Scenario { name: "normal: a game", leak: None, series: vec![
             s("pm:game.exe#6500", trace(18, DAY, 60.0, |m| alive(m, 30.0, 330.0, if m < 33.0 { 2_000.0 * (m - 29.0) } else { 6_000.0 + 120.0 * h(m - 33.0) - 400.0 * (((m - 33.0) / 40.0).floor() % 2.0) }))),
@@ -218,12 +230,17 @@ mod t {
         let out: Vec<Outcome> = scenarios().iter().map(run).collect();
         println!("{}", table(&out));
         assert!(out.iter().filter(|o| o.leak.is_some()).all(Outcome::caught), "every leak caught");
-        // M2, 6 Dec: 4 of 4 caught, 0 false alerts (baseline was 3 of 4 and 3). Keep it there.
+        // M2: 5 of 5 caught, 0 false alerts (before per-owner keying: 4 of 4 and 0). Keep it there.
+        assert_eq!(out.iter().filter(|o| o.leak.is_some()).count(), 5);
         assert_eq!(out.iter().map(|o| o.false_alerts()).sum::<usize>(), 0, "no false alerts");
         // Caught within the first hour of a leak.
         for o in out.iter().filter(|o| o.leak.is_some()) {
             assert!(o.alerts.iter().any(|a| o.hits(&a.0) && a.1 <= 60), "{} caught late", o.name);
         }
+        // The rotation leaker is one owner: every alert it raises is the same card's key.
+        let rot = out.iter().find(|o| o.name == "leak: rotation (3 children)").expect("rotation run");
+        let owners: std::collections::HashSet<&str> = rot.alerts.iter().map(|a| a.0.as_str()).collect();
+        assert_eq!(owners.len(), 1, "one card, one owner: {:?}", rot.alerts);
     }
 
     #[test]
