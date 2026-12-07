@@ -16,6 +16,7 @@ pub mod machinestate;
 pub mod status_page;
 pub mod loads;
 pub mod leak;
+pub mod pooltag;
 pub mod bench;
 
 #[cfg(windows)]

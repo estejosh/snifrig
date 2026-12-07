@@ -30,6 +30,7 @@ mod cpuhog;
 mod wslwatch;
 use crate::loads;
 use crate::leak::{self, Series, REALERT_SECS};
+use crate::pooltag;
 #[cfg(test)]
 use crate::leak::CAP;
 mod slowdown;
@@ -159,7 +160,7 @@ fn tag_hint(tag: &str) -> &'static str {
         "NtfF" | "NtfC" | "NtfR" | "NtFs" => "NTFS metadata caches: often benign and reclaimable after large directory scans. Only act if commit is also climbing.",
         "Proc" | "Thre" | "Job " => "process/thread/job objects retained after exit: some process is holding handles to dead processes. Look at processes with very high handle counts and restart them.",
         "MmSt" | "Mm  " | "MmCa" => "memory-manager structures (mapped sections): large mapped-file use or many open section views. Check for apps mapping big files.",
-        _ => "unknown tag: look it up in pooltag.txt (Windows Kits\\10\\Debuggers\\x64\\triage\\) or search driver files for the 4-char tag; correlate growth with spawn rate / a specific app.",
+        _ => "unknown tag: correlate growth with spawn rate / a specific app.",
     }
 }
 
@@ -465,6 +466,8 @@ impl Mon {
             let mut m = if k.starts_with("sp:") {
                 let kids = self.churn.get(k).map(|x| x.1.top()).unwrap_or_default();
                 leak::churn_card(leak::owner_name(k).unwrap_or(k.as_str()), slope, up, n, &kids)
+            } else if let Some(tg) = k.strip_prefix("tag:") {
+                pooltag::card_head(tg, slope, &pooltag::owner(tg))
             } else {
                 format!("{} {} growing {:.0} {} (now {:.0}, {} samples, {:.0}% steps up).", what, k, slope, unit, cur, n, up * 100.0)
             };
@@ -491,7 +494,7 @@ impl Mon {
             let key = format!("big:{}", n);
             if due(&self.cool, &key) {
                 self.cool.insert(key.clone(), t);
-                out.push((key, format!("kernel pool tag {} holds {:.0} MB. {}", n, v, tag_hint(&n))));
+                out.push((key, format!("Kernel memory tagged {} holds {:.0} MB. {} {}", n.trim_end(), v, pooltag::owner(&n), tag_hint(&n))));
             }
         }
         out
