@@ -11,6 +11,8 @@ jobs:
       - run: cargo build --release
       # Leak test bench: fails if a leak it caught is missed or false alerts go up.
       - run: cargo test -p snifrig bench -- --nocapture
+      # Footprint budget: one day of monitor state, memory and CPU (release build, as shipped).
+      - run: cargo test --release -p snifrig --test footprint -- --nocapture
       - uses: actions/upload-artifact@v4
         with:
           name: snifrig-windows
@@ -25,6 +27,8 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - run: cargo test -p snifrig-fix -p snifrig -p snifrig-mcp
+      # Footprint budget, release build: the CPU check is meaningful only there.
+      - run: cargo test --release -p snifrig --test footprint -- --nocapture
       - run: cargo build --release -p snifrig -p snifrig-mcp
       - uses: actions/upload-artifact@v4
         with:
