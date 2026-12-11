@@ -158,7 +158,7 @@ fn run_cmd(dir: &Path, file: &str, default: &[&str]) -> Result<(), String> {
     let custom = std::fs::read_to_string(dir.join(file)).ok().map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
     let mut c = match &custom {
         #[cfg(windows)]
-        Some(c) => { let mut x = std::process::Command::new("cmd.exe"); x.args(["/c", c]); x }
+        Some(c) => { let mut x = std::process::Command::new("cmd.exe"); use std::os::windows::process::CommandExt; x.arg("/c").raw_arg(c); x } // raw: cmd does not read \" escapes
         #[cfg(not(windows))]
         Some(c) => { let mut x = std::process::Command::new("sh"); x.args(["-c", c]); x }
         None => { let mut x = std::process::Command::new(default[0]); x.args(&default[1..]); x }
